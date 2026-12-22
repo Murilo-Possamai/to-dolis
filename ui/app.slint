@@ -1,0 +1,2752 @@
+import { ScrollView, DatePickerPopup, Date, Palette } from "std-widgets.slint";
+import "fonts/JetBrainsMono-Regular.ttf";
+import "fonts/JetBrainsMono-Bold.ttf";
+import "fonts/Doto.ttf";
+
+export struct Task {
+    id: int,
+    title: string,
+    done: bool,
+    due: string,
+    overdue: bool,
+    pick: Date,
+    priority: int,
+    meta: string,
+    depth: int,
+    has-children: bool,
+    collapsed: bool,
+}
+export struct MapNode {
+    id: int,
+    title: string,
+    done: bool,
+    priority: int,
+    root: bool,
+    x: float,
+    y: float,
+    w: float,
+    h: float,
+    children: int,
+    collapsed: bool,
+    moving: bool,
+}
+
+export struct MapEdge {
+    x1: float,
+    y1: float,
+    x2: float,
+    y2: float,
+    moving: int,
+}
+
+export struct MapBounds {
+    x: float,
+    y: float,
+    w: float,
+    h: float,
+}
+
+export struct Sub {
+    title: string,
+    done: bool,
+}
+export struct TaskDetail {
+    title: string,
+    done: bool,
+    priority: int,
+    notes: string,
+    meta: string,
+    subs: [Sub],
+}
+export struct ProjectItem {
+    idx: int,
+    name: string,
+    count: int,
+}
+
+export struct SearchHit {
+    id: int,
+    title: string,
+    done: bool,
+}
+export struct SearchGroup {
+    project: string,
+    tasks: [SearchHit],
+}
+
+export struct CalTask {
+    title: string,
+    done: bool,
+}
+export struct CalDay {
+    day: int,
+    iso: string,
+    in-month: bool,
+    today: bool,
+    tasks: [CalTask],
+    more: int,
+}
+export struct QuotaProvider {
+    id: string,
+    name: string,
+    enabled: bool,
+    detected: bool,
+}
+export struct QuotaStatus {
+    name: string,
+    level: string,
+    has-session: bool,
+    session-pct: float,
+    session-reset: string,
+    has-week: bool,
+    week-pct: float,
+    week-reset: string,
+    note: string,
+}
+export struct McpClient {
+    name: string,
+    steps: string,
+    snippet: string,
+}
+
+export struct ChatMsg {
+    user: bool,
+    text: string,
+    error: bool,
+}
+export global Lang {
+    pure callback t(string) -> string;
+}
+
+global Theme {
+    in-out property <bool> dark: true;
+    in-out property <color> accent: #D71921;
+    in-out property <int> ui-scale: 100;
+    out property <color> bg: dark ? #000000 : #F4F4F5;
+    out property <color> sidebar: dark ? rgb(15, 15, 15) : #EBEBED;
+    out property <color> surface: dark ? #1B1D1F : #FFFFFF;
+    out property <color> surface-hi: dark ? #25282B : #E3E3E6;
+    out property <color> line: dark ? #ffffff1a : #0000001a;
+    out property <color> hover: dark ? #ffffff0d : #0000000a;
+    out property <color> focus: dark ? #ffffff59 : #00000059;
+    out property <color> text: dark ? #F1F1F1 : #111214;
+    out property <color> text-2: dark ? #c9cbcd : #3a3d41;
+    out property <color> muted: dark ? #7D8084 : #6B6E72;
+    out property <color> faint: dark ? #55585c : #a0a3a7;
+    out property <color> red: #D71921;
+    out property <color> shadow: dark ? #000000cc : #00000038;
+    out property <color> scrim: dark ? #000000b3 : #00000059;
+    out property <string> dot-font: "Doto";
+
+    public pure function scaled(value: length, scale: int) -> length {
+        value * scale / 100
+    }
+    public pure function priority(p: int) -> color {
+        p == 1 ? self.red : p == 2 ? #E8A33D : p == 3 ? #8FB3E0 : self.muted
+    }
+    public pure function usage(pct: float) -> color {
+        pct >= 90 ? self.red : pct >= 75 ? #E8A33D : self.text
+    }
+}
+component Label inherits Text {
+    color: Theme.muted;
+    font-size: Theme.scaled(11px, Theme.ui-scale);
+    font-weight: 700;
+    letter-spacing: Theme.scaled(1.5px, Theme.ui-scale);
+    vertical-alignment: center;
+}
+
+component IconButton inherits Rectangle {
+    in property <image> icon;
+    in property <color> tint: Theme.muted;
+    out property <bool> hovered: ta.has-hover;
+    callback clicked();
+    width: Theme.scaled(36px, Theme.ui-scale);
+    height: Theme.scaled(36px, Theme.ui-scale);
+    border-radius: Theme.scaled(18px, Theme.ui-scale);
+    background: ta.has-hover ? Theme.surface-hi : transparent;
+    animate background { duration: 120ms; }
+    ta := TouchArea { clicked => { root.clicked(); } }
+    Image {
+        source: root.icon;
+        colorize: ta.has-hover ? Theme.text : root.tint;
+        width: Theme.scaled(18px, Theme.ui-scale);
+        height: Theme.scaled(18px, Theme.ui-scale);
+    }
+}
+component Field inherits Rectangle {
+    in property <string> placeholder;
+    in property <InputType> input-type;
+    in-out property <string> text <=> ti.text;
+    callback accepted(string);
+    callback edited(string);
+    forward-focus: ti;
+    height: Theme.scaled(40px, Theme.ui-scale);
+    border-radius: self.height / 2;
+    background: Theme.surface;
+    border-width: Theme.scaled(1px, Theme.ui-scale);
+    border-color: ti.has-focus ? Theme.focus : Theme.line;
+    animate border-color { duration: 120ms; }
+    TouchArea { clicked => { ti.focus(); } }
+    if ti.text == "": Text {
+        x: Theme.scaled(18px, Theme.ui-scale);
+        height: parent.height;
+        text: root.placeholder;
+        color: Theme.muted;
+        vertical-alignment: center;
+    }
+    ti := TextInput {
+        x: Theme.scaled(18px, Theme.ui-scale);
+        width: parent.width - Theme.scaled(36px, Theme.ui-scale);
+        height: parent.height;
+        color: Theme.text;
+        input-type: root.input-type;
+        vertical-alignment: center;
+        selection-background-color: Theme.accent;
+        accepted => { root.accepted(self.text); }
+        edited => { root.edited(self.text); }
+    }
+}
+
+component NavItem inherits Rectangle {
+    in property <image> icon;
+    in property <string> label;
+    in property <bool> selected;
+    in property <bool> collapsed;
+    callback clicked();
+    callback context(length, length);
+    height: Theme.scaled(40px, Theme.ui-scale);
+    border-radius: Theme.scaled(20px, Theme.ui-scale);
+    background: selected ? Theme.surface : ta.has-hover ? Theme.hover : transparent;
+    animate background { duration: 120ms; }
+    ta := TouchArea {
+        clicked => { root.clicked(); }
+        pointer-event(e) => {
+            if (e.kind == PointerEventKind.down && e.button == PointerEventButton.right) {
+                root.context(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+            }
+        }
+    }
+    HorizontalLayout {
+        padding-left: Theme.scaled(13px, Theme.ui-scale);
+        padding-right: Theme.scaled(16px, Theme.ui-scale);
+        padding-top: Theme.scaled(11px, Theme.ui-scale);
+        padding-bottom: Theme.scaled(11px, Theme.ui-scale);
+        spacing: Theme.scaled(12px, Theme.ui-scale);
+        Image {
+            source: root.icon;
+            colorize: root.selected ? Theme.text : Theme.muted;
+            width: Theme.scaled(18px, Theme.ui-scale);
+        }
+        if !root.collapsed: Text {
+            text: root.label;
+            color: root.selected ? Theme.text : Theme.text-2;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+            overflow: elide;
+        }
+        if !root.collapsed && root.selected: Rectangle {
+            width: Theme.scaled(6px, Theme.ui-scale);
+            height: Theme.scaled(6px, Theme.ui-scale);
+            y: (parent.height - self.height) / 2;
+            border-radius: Theme.scaled(3px, Theme.ui-scale);
+            background: Theme.accent;
+        }
+    }
+}
+
+component Sidebar inherits Rectangle {
+    in property <bool> collapsed;
+    in property <string> view;
+    in property <[ProjectItem]> projects;
+    in property <[ProjectItem]> recents;
+    callback new-task();
+    callback open-search();
+    callback select(string);
+    callback add-project(string);
+    callback project-menu(int, bool, length, length);
+    property <bool> adding;
+
+    width: collapsed ? Theme.scaled(64px, Theme.ui-scale) : Theme.scaled(260px, Theme.ui-scale);
+    animate width { duration: 200ms; easing: ease-in-out; }
+    background: Theme.sidebar;
+    clip: true;
+
+    VerticalLayout {
+        padding: Theme.scaled(10px, Theme.ui-scale);
+        padding-top: Theme.scaled(6px, Theme.ui-scale);
+        spacing: Theme.scaled(4px, Theme.ui-scale);
+        Rectangle {
+            height: Theme.scaled(40px, Theme.ui-scale);
+            border-radius: Theme.scaled(20px, Theme.ui-scale);
+            background: search-ta.has-hover ? Theme.surface-hi : Theme.surface;
+            border-width: Theme.scaled(1px, Theme.ui-scale);
+            border-color: Theme.line;
+            animate background { duration: 120ms; }
+            search-ta := TouchArea {
+                mouse-cursor: text;
+                clicked => { root.open-search(); }
+            }
+            HorizontalLayout {
+                padding-left: Theme.scaled(13px, Theme.ui-scale);
+                padding-right: Theme.scaled(14px, Theme.ui-scale);
+                padding-top: Theme.scaled(11px, Theme.ui-scale);
+                padding-bottom: Theme.scaled(11px, Theme.ui-scale);
+                spacing: Theme.scaled(12px, Theme.ui-scale);
+                Image {
+                    source: @image-url("icons/search.svg");
+                    colorize: Theme.muted;
+                    width: Theme.scaled(18px, Theme.ui-scale);
+                }
+                if !root.collapsed: Text {
+                    text: Lang.t("nav.search");
+                    color: Theme.muted;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                }
+                if !root.collapsed: Text {
+                    text: Lang.t("nav.search_hint");
+                    color: Theme.faint;
+                    font-size: Theme.scaled(10px, Theme.ui-scale);
+                    font-weight: 700;
+                    letter-spacing: Theme.scaled(1px, Theme.ui-scale);
+                    vertical-alignment: center;
+                }
+            }
+        }
+
+        Rectangle { height: Theme.scaled(10px, Theme.ui-scale); }
+
+        NavItem {
+            icon: @image-url("icons/today.svg");
+            label: Lang.t("nav.today");
+            collapsed: root.collapsed;
+            selected: root.view == "today";
+            clicked => { root.select("today"); }
+        }
+        NavItem {
+            icon: @image-url("icons/upcoming.svg");
+            label: Lang.t("nav.upcoming");
+            collapsed: root.collapsed;
+            selected: root.view == "upcoming";
+            clicked => { root.select("upcoming"); }
+        }
+        NavItem {
+            icon: @image-url("icons/calendar.svg");
+            label: Lang.t("nav.calendar");
+            collapsed: root.collapsed;
+            selected: root.view == "calendar";
+            clicked => { root.select("calendar"); }
+        }
+        NavItem {
+            icon: @image-url("icons/filters.svg");
+            label: Lang.t("nav.filters");
+            collapsed: root.collapsed;
+            selected: root.view == "filters";
+            clicked => { root.select("filters"); }
+        }
+        sv := ScrollView {
+            vertical-stretch: 1;
+            VerticalLayout {
+                width: sv.visible-width;
+                spacing: Theme.scaled(4px, Theme.ui-scale);
+                alignment: start;
+
+                if root.recents.length > 0 && !root.collapsed: HorizontalLayout {
+                    padding-left: Theme.scaled(14px, Theme.ui-scale);
+                    padding-top: Theme.scaled(18px, Theme.ui-scale);
+                    padding-bottom: Theme.scaled(4px, Theme.ui-scale);
+                    Label { text: Lang.t("nav.recents"); }
+                }
+                for p in root.recents: NavItem {
+                    icon: @image-url("icons/hash.svg");
+                    label: p.name;
+                    collapsed: root.collapsed;
+                    selected: false;
+                    clicked => { root.select("project:\{p.idx}"); }
+                    context(x, y) => { root.project-menu(p.idx, true, x, y); }
+                }
+
+                if !root.collapsed: HorizontalLayout {
+                    padding-left: Theme.scaled(14px, Theme.ui-scale);
+                    padding-top: Theme.scaled(12px, Theme.ui-scale);
+                    Label {
+                        text: Lang.t("nav.projects");
+                        horizontal-stretch: 1;
+                    }
+                    IconButton {
+                        icon: @image-url("icons/plus.svg");
+                        clicked => { root.adding = true; }
+                    }
+                }
+
+                if root.adding && !root.collapsed: Field {
+                    height: Theme.scaled(36px, Theme.ui-scale);
+                    placeholder: Lang.t("project.placeholder");
+                    init => { self.focus(); }
+                    accepted(text) => {
+                        if (text != "") { root.add-project(text); }
+                        root.adding = false;
+                    }
+                }
+
+                for p in root.projects: NavItem {
+                    icon: @image-url("icons/hash.svg");
+                    label: p.name;
+                    collapsed: root.collapsed;
+                    selected: root.view == "project:\{p.idx}";
+                    clicked => { root.select("project:\{p.idx}"); }
+                    context(x, y) => { root.project-menu(p.idx, false, x, y); }
+                }
+            }
+        }
+
+        NavItem {
+            icon: @image-url("icons/trash.svg");
+            label: Lang.t("nav.trash");
+            collapsed: root.collapsed;
+            selected: root.view == "trash";
+            clicked => { root.select("trash"); }
+        }
+        NavItem {
+            icon: @image-url("icons/settings.svg");
+            label: Lang.t("nav.settings");
+            collapsed: root.collapsed;
+            selected: root.view == "settings";
+            clicked => { root.select("settings"); }
+        }
+
+        Rectangle { height: Theme.scaled(6px, Theme.ui-scale); }
+
+        Rectangle {
+            height: Theme.scaled(40px, Theme.ui-scale);
+            border-radius: Theme.scaled(20px, Theme.ui-scale);
+            background: new-ta.pressed ? Theme.accent.darker(20%) : new-ta.has-hover ? Theme.accent.brighter(10%) : Theme.accent;
+            animate background { duration: 120ms; }
+            new-ta := TouchArea { clicked => { root.new-task(); } }
+            HorizontalLayout {
+                padding-left: Theme.scaled(13px, Theme.ui-scale);
+                padding-top: Theme.scaled(11px, Theme.ui-scale);
+                padding-bottom: Theme.scaled(11px, Theme.ui-scale);
+                spacing: Theme.scaled(12px, Theme.ui-scale);
+                Image {
+                    source: @image-url("icons/plus.svg");
+                    colorize: white;
+                    width: Theme.scaled(18px, Theme.ui-scale);
+                }
+                if !root.collapsed: Text {
+                    text: Lang.t("nav.new_task");
+                    color: white;
+                    font-weight: 700;
+                    letter-spacing: Theme.scaled(0.5px, Theme.ui-scale);
+                    vertical-alignment: center;
+                }
+            }
+        }
+    }
+}
+
+component WindowButton inherits Rectangle {
+    in property <image> icon;
+    in property <bool> danger;
+    callback clicked();
+    width: Theme.scaled(46px, Theme.ui-scale);
+    background: ta.has-hover ? (root.danger ? Theme.red : Theme.surface-hi) : transparent;
+    animate background { duration: 100ms; }
+    ta := TouchArea { clicked => { root.clicked(); } }
+    Image {
+        source: root.icon;
+        colorize: ta.has-hover ? Theme.text : Theme.muted;
+        width: Theme.scaled(14px, Theme.ui-scale);
+        height: Theme.scaled(14px, Theme.ui-scale);
+    }
+}
+component Ring inherits Path {
+    in property <float> radius;
+    in property <float> pct;
+    property <angle> sweep: clamp(root.pct, 0, 99.9) / 100 * 360deg;
+    width: Theme.scaled(24px, Theme.ui-scale);
+    height: Theme.scaled(24px, Theme.ui-scale);
+    viewbox-width: 24;
+    viewbox-height: 24;
+    fill: transparent;
+    stroke-width: Theme.scaled(2.5px, Theme.ui-scale);
+    visible: root.pct > 0.5;
+    MoveTo {
+        x: 12;
+        y: 12 - root.radius;
+    }
+    ArcTo {
+        radius-x: root.radius;
+        radius-y: root.radius;
+        large-arc: root.sweep > 180deg;
+        sweep: true;
+        x: 12 + root.radius * sin(root.sweep);
+        y: 12 - root.radius * cos(root.sweep);
+    }
+}
+component TitleBar inherits Rectangle {
+    in property <[QuotaStatus]> quota;
+    callback toggle-sidebar();
+    callback drag(length, length);
+    callback drag-move(length, length);
+    callback minimize();
+    callback maximize();
+    callback close();
+    callback quota-hover(int, length, bool);
+    height: Theme.scaled(44px, Theme.ui-scale);
+    background: Theme.sidebar;
+    TouchArea {
+        pointer-event(e) => {
+            if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
+                root.drag(self.mouse-x, self.mouse-y);
+            }
+        }
+        moved => { root.drag-move(self.mouse-x, self.mouse-y); }
+        double-clicked => { root.maximize(); }
+    }
+
+    HorizontalLayout {
+        padding-left: Theme.scaled(14px, Theme.ui-scale);
+        padding-right: Theme.scaled(4px, Theme.ui-scale);
+        spacing: Theme.scaled(8px, Theme.ui-scale);
+        IconButton {
+            y: (parent.height - self.height) / 2;
+            icon: @image-url("icons/sidebar.svg");
+            clicked => { root.toggle-sidebar(); }
+        }
+        Image {
+            y: (parent.height - self.height) / 2;
+            source: Theme.dark ? @image-url("icons/logo-type.svg") : @image-url("icons/logo-type-light.svg");
+            height: Theme.scaled(18px, Theme.ui-scale);
+            width: self.height * 938 / 141;
+        }
+        Rectangle { horizontal-stretch: 1; }
+        for q[i] in root.quota: Rectangle {
+            width: Theme.scaled(34px, Theme.ui-scale);
+            border-radius: Theme.scaled(8px, Theme.ui-scale);
+            background: ring-ta.has-hover ? Theme.surface-hi : transparent;
+            Rectangle {
+                width: Theme.scaled(24px, Theme.ui-scale);
+                height: Theme.scaled(24px, Theme.ui-scale);
+                Ring { radius: 10; pct: 100; stroke: Theme.surface-hi; }
+                Ring { radius: 5.5; pct: 100; stroke: Theme.surface-hi; }
+                if q.has-session: Ring { radius: 10; pct: q.session-pct; stroke: Theme.usage(q.session-pct); }
+                if q.has-week: Ring { radius: 5.5; pct: q.week-pct; stroke: Theme.usage(q.week-pct); }
+                if q.level == "none": Rectangle {
+                    width: Theme.scaled(5px, Theme.ui-scale);
+                    height: Theme.scaled(5px, Theme.ui-scale);
+                    border-radius: Theme.scaled(2.5px, Theme.ui-scale);
+                    background: Theme.muted;
+                }
+            }
+            ring-ta := TouchArea {
+                changed has-hover => {
+                    root.quota-hover(i, self.absolute-position.x + self.width / 2, self.has-hover);
+                }
+            }
+        }
+        Rectangle { width: Theme.scaled(4px, Theme.ui-scale); }
+        WindowButton {
+            icon: @image-url("icons/win-min.svg");
+            clicked => { root.minimize(); }
+        }
+        WindowButton {
+            icon: @image-url("icons/win-max.svg");
+            clicked => { root.maximize(); }
+        }
+        WindowButton {
+            icon: @image-url("icons/close.svg");
+            danger: true;
+            clicked => { root.close(); }
+        }
+    }
+}
+component QuotaBar inherits VerticalLayout {
+    in property <string> label;
+    in property <float> pct;
+    in property <string> reset;
+    spacing: Theme.scaled(6px, Theme.ui-scale);
+    HorizontalLayout {
+        Label {
+            text: root.label;
+            horizontal-stretch: 1;
+        }
+        Text {
+            text: "\{round(root.pct)}%";
+            color: root.pct >= 90 ? Theme.red : Theme.text;
+            font-family: Theme.dot-font;
+            font-size: Theme.scaled(20px, Theme.ui-scale);
+            font-weight: 900;
+        }
+    }
+    Rectangle {
+        height: Theme.scaled(6px, Theme.ui-scale);
+        border-radius: Theme.scaled(3px, Theme.ui-scale);
+        background: Theme.surface-hi;
+        Rectangle {
+            x: 0;
+            width: parent.width * clamp(root.pct, 0, 100) / 100;
+            border-radius: Theme.scaled(3px, Theme.ui-scale);
+            background: Theme.usage(root.pct);
+        }
+    }
+    Text {
+        text: root.reset;
+        color: Theme.muted;
+        font-size: Theme.scaled(11px, Theme.ui-scale);
+    }
+}
+component QuotaCard inherits Rectangle {
+    in property <QuotaStatus> q;
+    width: Theme.scaled(260px, Theme.ui-scale);
+    height: content.preferred-height;
+    border-radius: Theme.scaled(18px, Theme.ui-scale);
+    background: Theme.surface;
+    border-width: Theme.scaled(1px, Theme.ui-scale);
+    border-color: Theme.line;
+    drop-shadow-blur: Theme.scaled(24px, Theme.ui-scale);
+    drop-shadow-color: Theme.shadow;
+    content := VerticalLayout {
+        padding: Theme.scaled(16px, Theme.ui-scale);
+        spacing: Theme.scaled(14px, Theme.ui-scale);
+        Text {
+            text: root.q.name;
+            color: Theme.text;
+            font-weight: 700;
+        }
+        if root.q.has-session: QuotaBar {
+            label: Lang.t("quota.session");
+            pct: root.q.session-pct;
+            reset: root.q.session-reset;
+        }
+        if root.q.has-week: QuotaBar {
+            label: Lang.t("quota.week");
+            pct: root.q.week-pct;
+            reset: root.q.week-reset;
+        }
+        if root.q.note != "": Text {
+            text: root.q.note;
+            color: Theme.muted;
+            font-size: Theme.scaled(12px, Theme.ui-scale);
+            wrap: word-wrap;
+        }
+    }
+}
+component ResizeEdge inherits TouchArea {
+    in property <string> direction;
+    callback resize(string);
+    pointer-event(e) => {
+        if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
+            root.resize(root.direction);
+        }
+    }
+}
+component Chip inherits Rectangle {
+    in property <string> text;
+    in property <bool> active;
+    callback clicked();
+    height: Theme.scaled(30px, Theme.ui-scale);
+    width: chip-text.preferred-width + Theme.scaled(28px, Theme.ui-scale);
+    border-radius: Theme.scaled(15px, Theme.ui-scale);
+    background: root.active ? Theme.text : ta.has-hover ? Theme.surface-hi : Theme.surface;
+    animate background { duration: 120ms; }
+    ta := TouchArea { clicked => { root.clicked(); } }
+    chip-text := Text {
+        text: root.text;
+        color: root.active ? Theme.bg : Theme.text;
+        font-size: Theme.scaled(11px, Theme.ui-scale);
+        font-weight: 700;
+        letter-spacing: Theme.scaled(1px, Theme.ui-scale);
+    }
+}
+
+component CalendarPage inherits Rectangle {
+    in property <string> title;
+    in property <[CalDay]> days;
+    in property <[string]> weekdays;
+    callback shift(int);
+    callback pick(string);
+    background: Theme.bg;
+
+    VerticalLayout {
+        padding: Theme.scaled(36px, Theme.ui-scale);
+        padding-top: Theme.scaled(28px, Theme.ui-scale);
+        spacing: Theme.scaled(16px, Theme.ui-scale);
+
+        HorizontalLayout {
+            spacing: Theme.scaled(8px, Theme.ui-scale);
+            Text {
+                text: root.title;
+                color: Theme.text;
+                font-family: Theme.dot-font;
+                font-size: Theme.scaled(44px, Theme.ui-scale);
+                font-weight: 900;
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+            }
+            Chip { y: (parent.height - self.height) / 2; text: "‹"; clicked => { root.shift(-1); } }
+            Chip { y: (parent.height - self.height) / 2; text: Lang.t("date.go_today"); clicked => { root.shift(0); } }
+            Chip { y: (parent.height - self.height) / 2; text: "›"; clicked => { root.shift(1); } }
+        }
+
+        HorizontalLayout {
+            for w in root.weekdays: Label {
+                horizontal-stretch: 1;
+                text: w;
+            }
+        }
+        grid := Rectangle {
+            vertical-stretch: 1;
+            property <length> cw: self.width / 7;
+            property <length> ch: self.height / 6;
+            for d[i] in root.days: Rectangle {
+                x: mod(i, 7) * grid.cw;
+                y: floor(i / 7) * grid.ch;
+                width: grid.cw;
+                height: grid.ch;
+                Rectangle {
+                    x: Theme.scaled(3px, Theme.ui-scale);
+                    y: Theme.scaled(3px, Theme.ui-scale);
+                    width: parent.width - Theme.scaled(6px, Theme.ui-scale);
+                    height: parent.height - Theme.scaled(6px, Theme.ui-scale);
+                    border-radius: Theme.scaled(14px, Theme.ui-scale);
+                    border-width: Theme.scaled(1px, Theme.ui-scale);
+                    border-color: d.today ? Theme.accent : Theme.line;
+                    background: cell-ta.has-hover ? Theme.surface : transparent;
+                    opacity: d.in-month ? 1 : 0.35;
+                    clip: true;
+                    cell-ta := TouchArea { clicked => { root.pick(d.iso); } }
+                    VerticalLayout {
+                        padding: Theme.scaled(10px, Theme.ui-scale);
+                        spacing: Theme.scaled(3px, Theme.ui-scale);
+                        alignment: start;
+                        Text {
+                            text: d.day;
+                            color: d.today ? Theme.accent : Theme.text;
+                            font-family: Theme.dot-font;
+                            font-size: Theme.scaled(20px, Theme.ui-scale);
+                            font-weight: 900;
+                        }
+                        for t in d.tasks: Text {
+                            text: "• " + t.title;
+                            color: t.done ? Theme.muted : Theme.text-2;
+                            font-size: Theme.scaled(11px, Theme.ui-scale);
+                            overflow: elide;
+                        }
+                        if d.more > 0: Text {
+                            text: "+\{d.more}";
+                            color: Theme.muted;
+                            font-size: Theme.scaled(11px, Theme.ui-scale);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+component CopyText inherits Rectangle {
+    in property <string> text;
+    height: ti.preferred-height + Theme.scaled(22px, Theme.ui-scale);
+    border-radius: Theme.scaled(12px, Theme.ui-scale);
+    background: Theme.surface-hi;
+    ti := TextInput {
+        x: Theme.scaled(14px, Theme.ui-scale);
+        y: Theme.scaled(11px, Theme.ui-scale);
+        width: parent.width - Theme.scaled(28px, Theme.ui-scale);
+        text: root.text;
+        read-only: true;
+        single-line: false;
+        wrap: word-wrap;
+        color: Theme.text;
+        selection-background-color: Theme.accent;
+    }
+}
+component Section inherits VerticalLayout {
+    in property <string> title;
+    spacing: Theme.scaled(10px, Theme.ui-scale);
+    Label { text: root.title; }
+    Rectangle {
+        border-radius: Theme.scaled(20px, Theme.ui-scale);
+        background: Theme.surface;
+        VerticalLayout {
+            padding: Theme.scaled(20px, Theme.ui-scale);
+            spacing: Theme.scaled(12px, Theme.ui-scale);
+            @children
+        }
+    }
+}
+
+component SettingsPage inherits Rectangle {
+    in property <string> lang;
+    in property <string> api-key;
+    in property <string> data-path;
+    in property <[QuotaProvider]> quota;
+    in property <string> detect-status;
+    in property <string> provider;
+    in property <string> openrouter-key;
+    in property <string> openrouter-model;
+    in property <string> mcp-url;
+    in property <[McpClient]> mcp-clients;
+    in property <string> mcp-error;
+    property <int> mcp-client;
+    in property <bool> dark;
+    in property <color> accent;
+    in property <string> accent-hex;
+    in property <int> ui-scale;
+    callback set-dark(bool);
+    callback set-accent(string);
+    callback set-scale(int);
+    callback set-lang(string);
+    callback set-api-key(string);
+    callback set-provider(string);
+    callback set-openrouter-key(string);
+    callback set-openrouter-model(string);
+    callback open-data-folder();
+    callback toggle-quota(string);
+    callback detect-quota();
+    background: Theme.bg;
+    sv := ScrollView {
+        VerticalLayout {
+            width: min(sv.visible-width, Theme.scaled(760px, Theme.ui-scale));
+            padding: Theme.scaled(36px, Theme.ui-scale);
+            padding-top: Theme.scaled(28px, Theme.ui-scale);
+            spacing: Theme.scaled(28px, Theme.ui-scale);
+            alignment: start;
+
+            Text {
+                text: Lang.t("nav.settings");
+                color: Theme.text;
+                font-family: Theme.dot-font;
+                font-size: Theme.scaled(44px, Theme.ui-scale);
+                font-weight: 900;
+            }
+
+            Section {
+                title: Lang.t("settings.appearance");
+                Label { text: Lang.t("settings.theme"); color: Theme.text; }
+                HorizontalLayout {
+                    spacing: Theme.scaled(8px, Theme.ui-scale);
+                    alignment: start;
+                    Chip { text: Lang.t("theme.dark"); active: root.dark; clicked => { root.set-dark(true); } }
+                    Chip { text: Lang.t("theme.light"); active: !root.dark; clicked => { root.set-dark(false); } }
+                }
+
+                Label { text: Lang.t("settings.accent"); color: Theme.text; }
+                HorizontalLayout {
+                    spacing: Theme.scaled(10px, Theme.ui-scale);
+                    alignment: start;
+                    for sw in [
+                        { hex: "#D71921", c: #D71921 }, { hex: "#FF6B00", c: #FF6B00 }, { hex: "#F5B700", c: #F5B700 },
+                        { hex: "#2EB872", c: #2EB872 }, { hex: "#2F7CF6", c: #2F7CF6 }, { hex: "#8B5CF6", c: #8B5CF6 },
+                        { hex: "#EC4899", c: #EC4899 },
+                    ]: Rectangle {
+                        width: Theme.scaled(30px, Theme.ui-scale);
+                        height: Theme.scaled(30px, Theme.ui-scale);
+                        border-radius: Theme.scaled(15px, Theme.ui-scale);
+                        background: sw.c;
+                        border-width: root.accent-hex == sw.hex ? Theme.scaled(3px, Theme.ui-scale) : Theme.scaled(0px, Theme.ui-scale);
+                        border-color: Theme.text;
+                        TouchArea { clicked => { root.set-accent(sw.hex); } }
+                    }
+                    Field {
+                        width: Theme.scaled(130px, Theme.ui-scale);
+                        height: Theme.scaled(30px, Theme.ui-scale);
+                        placeholder: "#RRGGBB";
+                        text: root.accent-hex;
+                        accepted(text) => { root.set-accent(text); }
+                    }
+                }
+
+                Label { text: Lang.t("settings.scale"); color: Theme.text; }
+                HorizontalLayout {
+                    spacing: Theme.scaled(8px, Theme.ui-scale);
+                    alignment: start;
+                    for pct in [90, 100, 120]: Chip {
+                        text: "\{pct}%";
+                        active: root.ui-scale == pct;
+                        clicked => { root.set-scale(pct); }
+                    }
+                }
+            }
+
+            Section {
+                title: Lang.t("settings.general");
+                Label { text: Lang.t("settings.language"); color: Theme.text; }
+                HorizontalLayout {
+                    spacing: Theme.scaled(8px, Theme.ui-scale);
+                    alignment: start;
+                    for opt in [{ code: "pt-BR", name: "Português" }, { code: "en", name: "English" }]: Chip {
+                        text: opt.name;
+                        active: root.lang == opt.code;
+                        clicked => { root.set-lang(opt.code); }
+                    }
+                }
+                Text {
+                    text: Lang.t("settings.language_note");
+                    color: Theme.muted;
+                    font-size: Theme.scaled(12px, Theme.ui-scale);
+                }
+            }
+
+            Section {
+                title: Lang.t("settings.ai");
+                Label { text: Lang.t("settings.provider"); color: Theme.text; }
+                HorizontalLayout {
+                    spacing: Theme.scaled(8px, Theme.ui-scale);
+                    alignment: start;
+                    for opt in [{ id: "anthropic", name: "Anthropic" }, { id: "openrouter", name: "OpenRouter" }, { id: "claude-code", name: "Claude Code" }]: Chip {
+                        text: opt.name;
+                        active: root.provider == opt.id;
+                        clicked => { root.set-provider(opt.id); }
+                    }
+                }
+                if root.provider == "anthropic": Label { text: Lang.t("settings.api_key"); color: Theme.text; }
+                if root.provider == "anthropic": Field {
+                    placeholder: "sk-ant-…";
+                    input-type: password;
+                    text: root.api-key;
+                    edited(text) => { root.set-api-key(text); }
+                }
+                if root.provider == "openrouter": Label { text: Lang.t("settings.openrouter_key"); color: Theme.text; }
+                if root.provider == "openrouter": Field {
+                    placeholder: "sk-or-…";
+                    input-type: password;
+                    text: root.openrouter-key;
+                    edited(text) => { root.set-openrouter-key(text); }
+                }
+                if root.provider == "openrouter": Label { text: Lang.t("settings.openrouter_model"); color: Theme.text; }
+                if root.provider == "openrouter": Field {
+                    placeholder: "anthropic/claude-opus-5.5";
+                    text: root.openrouter-model;
+                    edited(text) => { root.set-openrouter-model(text); }
+                }
+                Text {
+                    text: root.provider == "openrouter" ? Lang.t("settings.openrouter_note")
+                        : root.provider == "claude-code" ? Lang.t("settings.claude_code_note")
+                        : Lang.t("settings.api_key_note");
+                    color: Theme.muted;
+                    font-size: Theme.scaled(12px, Theme.ui-scale);
+                    wrap: word-wrap;
+                }
+
+                Rectangle { height: Theme.scaled(1px, Theme.ui-scale); background: Theme.line; }
+
+                HorizontalLayout {
+                    spacing: Theme.scaled(12px, Theme.ui-scale);
+                    Label {
+                        text: Lang.t("settings.quota");
+                        color: Theme.text;
+                        horizontal-stretch: 1;
+                    }
+                    Text {
+                        text: root.detect-status;
+                        color: Theme.muted;
+                        font-size: Theme.scaled(12px, Theme.ui-scale);
+                        vertical-alignment: center;
+                    }
+                    Chip {
+                        text: Lang.t("settings.detect");
+                        clicked => { root.detect-quota(); }
+                    }
+                }
+                Text {
+                    text: Lang.t("settings.quota_note");
+                    color: Theme.muted;
+                    font-size: Theme.scaled(12px, Theme.ui-scale);
+                    wrap: word-wrap;
+                }
+                for p in root.quota: Rectangle {
+                    height: Theme.scaled(44px, Theme.ui-scale);
+                    border-radius: Theme.scaled(14px, Theme.ui-scale);
+                    background: row-ta.has-hover ? Theme.surface-hi : transparent;
+                    animate background { duration: 120ms; }
+                    row-ta := TouchArea { clicked => { root.toggle-quota(p.id); } }
+                    HorizontalLayout {
+                        padding-left: Theme.scaled(12px, Theme.ui-scale);
+                        padding-right: Theme.scaled(12px, Theme.ui-scale);
+                        spacing: Theme.scaled(10px, Theme.ui-scale);
+                        Text {
+                            text: p.name;
+                            color: p.enabled ? Theme.text : Theme.muted;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                        }
+                        if p.detected: Label {
+                            text: Lang.t("settings.detected");
+                            color: Theme.text;
+                        }
+                        Rectangle {
+                            y: (parent.height - self.height) / 2;
+                            width: Theme.scaled(40px, Theme.ui-scale);
+                            height: Theme.scaled(22px, Theme.ui-scale);
+                            border-radius: Theme.scaled(11px, Theme.ui-scale);
+                            background: p.enabled ? Theme.accent : Theme.surface-hi;
+                            animate background { duration: 150ms; }
+                            Rectangle {
+                                x: p.enabled ? parent.width - self.width - Theme.scaled(3px, Theme.ui-scale) : Theme.scaled(3px, Theme.ui-scale);
+                                y: Theme.scaled(3px, Theme.ui-scale);
+                                width: Theme.scaled(16px, Theme.ui-scale);
+                                height: Theme.scaled(16px, Theme.ui-scale);
+                                border-radius: Theme.scaled(8px, Theme.ui-scale);
+                                background: Theme.text;
+                                animate x { duration: 150ms; easing: ease-in-out; }
+                            }
+                        }
+                    }
+                }
+            }
+
+            Section {
+                title: Lang.t("settings.mcp");
+                if root.mcp-error == "": Text {
+                    text: Lang.t("settings.mcp_on");
+                    color: Theme.muted;
+                    font-size: Theme.scaled(12px, Theme.ui-scale);
+                    wrap: word-wrap;
+                }
+                if root.mcp-error == "": CopyText { text: root.mcp-url; }
+                if root.mcp-error == "": HorizontalLayout {
+                    spacing: Theme.scaled(8px, Theme.ui-scale);
+                    alignment: start;
+                    for c[i] in root.mcp-clients: Chip {
+                        text: c.name;
+                        active: root.mcp-client == i;
+                        clicked => { root.mcp-client = i; }
+                    }
+                }
+                if root.mcp-error == "" && root.mcp-client < root.mcp-clients.length: Text {
+                    text: root.mcp-clients[root.mcp-client].steps;
+                    color: Theme.text;
+                    wrap: word-wrap;
+                }
+                if root.mcp-error == "" && root.mcp-client < root.mcp-clients.length: CopyText {
+                    text: root.mcp-clients[root.mcp-client].snippet;
+                }
+                if root.mcp-error != "": Text {
+                    text: Lang.t("settings.mcp_off") + " " + root.mcp-error;
+                    color: Theme.red;
+                    font-size: Theme.scaled(12px, Theme.ui-scale);
+                    wrap: word-wrap;
+                }
+            }
+
+            Section {
+                title: Lang.t("settings.data");
+                HorizontalLayout {
+                    spacing: Theme.scaled(12px, Theme.ui-scale);
+                    Text {
+                        text: root.data-path;
+                        color: Theme.text;
+                        wrap: word-wrap;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                    }
+                    Chip {
+                        y: (parent.height - self.height) / 2;
+                        text: Lang.t("settings.open_folder");
+                        clicked => { root.open-data-folder(); }
+                    }
+                }
+            }
+        }
+    }
+}
+component Check inherits Rectangle {
+    in property <bool> checked;
+    in property <color> ring: Theme.muted;
+    out property <bool> hovered: ta.has-hover;
+    callback toggled();
+    width: Theme.scaled(20px, Theme.ui-scale);
+    height: Theme.scaled(20px, Theme.ui-scale);
+    border-radius: Theme.scaled(10px, Theme.ui-scale);
+    border-width: Theme.scaled(1.5px, Theme.ui-scale);
+    border-color: checked ? Theme.accent : ta.has-hover ? Theme.text : root.ring;
+    animate border-color { duration: 150ms; }
+    Rectangle {
+        width: root.checked ? Theme.scaled(10px, Theme.ui-scale) : Theme.scaled(0px, Theme.ui-scale);
+        height: self.width;
+        border-radius: self.width / 2;
+        background: Theme.accent;
+        animate width { duration: 180ms; easing: ease-out; }
+    }
+    ta := TouchArea { clicked => { root.toggled(); } }
+}
+
+component TaskRow inherits Rectangle {
+    in property <Task> task;
+    in property <bool> tree;
+    callback collapse();
+    callback toggled();
+    callback removed();
+    callback open();
+    callback set-due(Date);
+    callback clear-due();
+
+    picker := DatePickerPopup {
+        x: root.width - Theme.scaled(360px, Theme.ui-scale);
+        y: root.height;
+        title: Lang.t("date.pick");
+        date: root.task.pick;
+        accepted(d) => {
+            self.close();
+            root.set-due(d);
+        }
+        canceled => { self.close(); }
+    }
+    property <bool> due-hover;
+    property <bool> cal-hover;
+    property <bool> chev-hover;
+    property <bool> hovered: area.has-hover || check.hovered || del.hovered || root.chev-hover
+        || (task.due != "" && root.due-hover) || (task.due == "" && root.cal-hover);
+    height: task.meta != "" ? Theme.scaled(60px, Theme.ui-scale) : Theme.scaled(52px, Theme.ui-scale);
+    border-radius: Theme.scaled(16px, Theme.ui-scale);
+    background: root.hovered ? Theme.surface : transparent;
+    animate background { duration: 120ms; }
+    area := TouchArea { clicked => { root.open(); } }
+    HorizontalLayout {
+        padding-left: Theme.scaled(16px, Theme.ui-scale) + (root.tree ? Theme.scaled(24px, Theme.ui-scale) * task.depth : 0px);
+        padding-right: Theme.scaled(8px, Theme.ui-scale);
+        spacing: Theme.scaled(14px, Theme.ui-scale);
+        if root.tree: Rectangle {
+            width: Theme.scaled(18px, Theme.ui-scale);
+            chev-ta := TouchArea {
+                enabled: task.has-children;
+                clicked => { root.collapse(); }
+                changed has-hover => { root.chev-hover = self.has-hover; }
+            }
+            if task.has-children: Text {
+                text: task.collapsed ? "▸" : "▾";
+                color: chev-ta.has-hover ? Theme.text : Theme.muted;
+                font-size: Theme.scaled(14px, Theme.ui-scale);
+            }
+        }
+        check := Check {
+            y: (parent.height - self.height) / 2;
+            checked: task.done;
+            ring: Theme.priority(task.priority);
+            toggled => { root.toggled(); }
+        }
+        VerticalLayout {
+            alignment: center;
+            spacing: Theme.scaled(3px, Theme.ui-scale);
+            horizontal-stretch: 1;
+            Text {
+                text: task.title;
+                color: task.done ? Theme.muted : Theme.text;
+                overflow: elide;
+                animate color { duration: 150ms; }
+            }
+            if task.meta != "": Text {
+                text: task.meta;
+                color: Theme.muted;
+                font-size: Theme.scaled(11px, Theme.ui-scale);
+                overflow: elide;
+            }
+        }
+        if task.due != "": Rectangle {
+            y: (parent.height - self.height) / 2;
+            height: Theme.scaled(26px, Theme.ui-scale);
+            border-radius: Theme.scaled(13px, Theme.ui-scale);
+            border-width: Theme.scaled(1px, Theme.ui-scale);
+            border-color: task.overdue ? Theme.red : Theme.line;
+            background: due-ta.has-hover ? Theme.surface-hi : transparent;
+            due-ta := TouchArea {
+                clicked => { picker.show(); }
+                changed has-hover => { root.due-hover = self.has-hover || clear-hover; }
+            }
+            property <bool> clear-hover;
+            HorizontalLayout {
+                padding-left: Theme.scaled(12px, Theme.ui-scale);
+                padding-right: root.hovered ? Theme.scaled(4px, Theme.ui-scale) : Theme.scaled(12px, Theme.ui-scale);
+                spacing: Theme.scaled(4px, Theme.ui-scale);
+                Text {
+                    text: task.due;
+                    color: task.overdue ? Theme.red : Theme.muted;
+                    font-size: Theme.scaled(11px, Theme.ui-scale);
+                    font-weight: 700;
+                    letter-spacing: Theme.scaled(1px, Theme.ui-scale);
+                    vertical-alignment: center;
+                }
+                if root.hovered: Rectangle {
+                    width: Theme.scaled(18px, Theme.ui-scale);
+                    Text {
+                        text: "✕";
+                        color: clear-ta.has-hover ? Theme.text : Theme.muted;
+                        font-size: Theme.scaled(10px, Theme.ui-scale);
+                    }
+                    clear-ta := TouchArea {
+                        clicked => { root.clear-due(); }
+                        changed has-hover => {
+                            clear-hover = self.has-hover;
+                            root.due-hover = self.has-hover || due-ta.has-hover;
+                        }
+                    }
+                }
+            }
+        }
+        if task.due == "": IconButton {
+            y: (parent.height - self.height) / 2;
+            icon: @image-url("icons/calendar.svg");
+            opacity: root.hovered ? 1 : 0;
+            clicked => { picker.show(); }
+            changed hovered => { root.cal-hover = self.hovered; }
+        }
+        del := IconButton {
+            y: (parent.height - self.height) / 2;
+            icon: @image-url("icons/close.svg");
+            opacity: root.hovered ? 1 : 0;
+            animate opacity { duration: 120ms; }
+            clicked => { root.removed(); }
+        }
+    }
+    Rectangle {
+        y: parent.height - Theme.scaled(1px, Theme.ui-scale);
+        x: Theme.scaled(16px, Theme.ui-scale);
+        width: parent.width - Theme.scaled(32px, Theme.ui-scale);
+        height: Theme.scaled(1px, Theme.ui-scale);
+        background: root.hovered ? transparent : Theme.line;
+    }
+}
+component TextArea inherits Rectangle {
+    in property <string> placeholder;
+    in property <length> min-h: Theme.scaled(40px, Theme.ui-scale);
+    in property <length> max-h: Theme.scaled(200px, Theme.ui-scale);
+    in property <length> pad-x: Theme.scaled(14px, Theme.ui-scale);
+    in property <length> pad-y: Theme.scaled(11px, Theme.ui-scale);
+    in property <length> font-size: Theme.scaled(13px, Theme.ui-scale);
+    in property <int> font-weight: 400;
+    in property <string> enter-mode: "newline";
+    in-out property <string> text <=> ti.text;
+    out property <bool> focused: ti.has-focus;
+    callback edited(string);
+    callback enter();
+    forward-focus: ti;
+    height: clamp(ti.preferred-height + 2 * root.pad-y, root.min-h, root.max-h);
+    clip: true;
+    TouchArea { clicked => { ti.focus(); } }
+    if ti.text == "": Text {
+        x: root.pad-x;
+        y: root.pad-y;
+        text: root.placeholder;
+        color: Theme.muted;
+        font-size: root.font-size;
+    }
+    FocusScope {
+        focus-on-click: false;
+        capture-key-pressed(e) => {
+            if (e.text == Key.Return && root.enter-mode != "newline" && !(root.enter-mode == "send" && e.modifiers.shift)) {
+                if (root.enter-mode == "send") { root.enter(); }
+                return accept;
+            }
+            reject
+        }
+        sv := ScrollView {
+            y: root.pad-y;
+            width: root.width;
+            height: root.height - 2 * root.pad-y;
+            VerticalLayout {
+                width: sv.visible-width;
+                padding-left: root.pad-x;
+                padding-right: root.pad-x;
+                ti := TextInput {
+                    single-line: false;
+                    wrap: word-wrap;
+                    color: Theme.text;
+                    font-size: root.font-size;
+                    font-weight: root.font-weight;
+                    selection-background-color: Theme.accent;
+                    edited => { root.edited(self.text); }
+                    cursor-position-changed(pos) => {
+                        if (pos.y < -sv.content-y) {
+                            sv.content-y = -pos.y;
+                        } else if (pos.y + root.font-size * 1.5 > -sv.content-y + sv.visible-height) {
+                            sv.content-y = -(pos.y + root.font-size * 1.5 - sv.visible-height);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+component ChatPanel inherits Rectangle {
+    in property <[ChatMsg]> messages;
+    in property <bool> busy;
+    callback send(string);
+    callback stop();
+    callback clear();
+    callback close();
+
+    width: Theme.scaled(380px, Theme.ui-scale);
+    background: Theme.sidebar;
+
+    VerticalLayout {
+        HorizontalLayout {
+            padding: Theme.scaled(10px, Theme.ui-scale);
+            padding-left: Theme.scaled(20px, Theme.ui-scale);
+            padding-top: Theme.scaled(14px, Theme.ui-scale);
+            spacing: Theme.scaled(2px, Theme.ui-scale);
+            Label {
+                text: Lang.t("chat.title");
+                horizontal-stretch: 1;
+            }
+            Rectangle {
+                width: Theme.scaled(8px, Theme.ui-scale);
+                height: Theme.scaled(8px, Theme.ui-scale);
+                y: (parent.height - self.height) / 2;
+                border-radius: Theme.scaled(4px, Theme.ui-scale);
+                background: root.busy ? Theme.accent : transparent;
+            }
+            Rectangle { width: Theme.scaled(6px, Theme.ui-scale); }
+            IconButton {
+                icon: @image-url("icons/plus.svg");
+                clicked => { root.clear(); }
+            }
+            IconButton {
+                icon: @image-url("icons/close.svg");
+                clicked => { root.close(); }
+            }
+        }
+
+        sv := ScrollView {
+            vertical-stretch: 1;
+            changed content-height => {
+                self.content-y = min(Theme.scaled(0px, Theme.ui-scale), self.visible-height - self.content-height);
+            }
+            VerticalLayout {
+                width: sv.visible-width;
+                padding: Theme.scaled(20px, Theme.ui-scale);
+                padding-top: Theme.scaled(8px, Theme.ui-scale);
+                spacing: Theme.scaled(16px, Theme.ui-scale);
+                alignment: start;
+
+                if root.messages.length == 0: Text {
+                    text: Lang.t("chat.empty");
+                    color: Theme.muted;
+                    wrap: word-wrap;
+                }
+                for m in root.messages: HorizontalLayout {
+                    spacing: Theme.scaled(8px, Theme.ui-scale);
+                    alignment: m.user ? end : start;
+                    if !m.user: Image {
+                        source: @image-url("icons/ico.svg");
+                        width: Theme.scaled(24px, Theme.ui-scale);
+                        height: Theme.scaled(24px, Theme.ui-scale);
+                    }
+                    Rectangle {
+                        max-width: sv.visible-width - Theme.scaled(100px, Theme.ui-scale);
+                        border-radius: Theme.scaled(16px, Theme.ui-scale);
+                        background: m.user ? Theme.surface-hi : Theme.surface;
+                        border-width: m.error ? Theme.scaled(1px, Theme.ui-scale) : Theme.scaled(0px, Theme.ui-scale);
+                        border-color: Theme.red;
+                        VerticalLayout {
+                            padding-left: Theme.scaled(14px, Theme.ui-scale);
+                            padding-right: Theme.scaled(14px, Theme.ui-scale);
+                            padding-top: Theme.scaled(10px, Theme.ui-scale);
+                            padding-bottom: Theme.scaled(10px, Theme.ui-scale);
+                            Text {
+                                text: m.text == "" ? "···" : m.text;
+                                color: m.error ? Theme.red : m.user ? Theme.text : Theme.text-2;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+                    if m.user: Rectangle {
+                        width: Theme.scaled(24px, Theme.ui-scale);
+                        height: Theme.scaled(24px, Theme.ui-scale);
+                        border-radius: Theme.scaled(12px, Theme.ui-scale);
+                        background: Theme.surface-hi;
+                        Image {
+                            source: @image-url("icons/user.svg");
+                            colorize: Theme.muted;
+                            width: Theme.scaled(14px, Theme.ui-scale);
+                            height: Theme.scaled(14px, Theme.ui-scale);
+                        }
+                    }
+                }
+            }
+        }
+
+        HorizontalLayout {
+            padding: Theme.scaled(12px, Theme.ui-scale);
+            spacing: Theme.scaled(8px, Theme.ui-scale);
+            msg := TextArea {
+                placeholder: Lang.t("chat.placeholder");
+                enter-mode: "send";
+                pad-x: Theme.scaled(18px, Theme.ui-scale);
+                max-h: Theme.scaled(150px, Theme.ui-scale);
+                border-radius: Theme.scaled(20px, Theme.ui-scale);
+                background: Theme.surface;
+                border-width: Theme.scaled(1px, Theme.ui-scale);
+                border-color: self.focused ? Theme.focus : Theme.line;
+                init => { self.focus(); }
+                enter => { root.submit(); }
+            }
+            Rectangle {
+                y: parent.height - self.height - Theme.scaled(12px, Theme.ui-scale);
+                width: Theme.scaled(40px, Theme.ui-scale);
+                height: Theme.scaled(40px, Theme.ui-scale);
+                border-radius: Theme.scaled(20px, Theme.ui-scale);
+                background: root.busy ? Theme.text : msg.text == "" ? Theme.surface : Theme.accent;
+                animate background { duration: 120ms; }
+                Image {
+                    source: root.busy ? @image-url("icons/stop.svg") : @image-url("icons/send.svg");
+                    colorize: root.busy ? Theme.bg : msg.text == "" ? Theme.muted : white;
+                    width: Theme.scaled(root.busy ? 14px : 18px, Theme.ui-scale);
+                    height: self.width;
+                }
+                TouchArea { clicked => { if (root.busy) { root.stop(); } else { root.submit(); } } }
+            }
+        }
+    }
+
+    function submit() {
+        if (!root.busy && msg.text != "") {
+            root.send(msg.text);
+            msg.text = "";
+        }
+    }
+}
+component PrimaryButton inherits Rectangle {
+    in property <string> text;
+    callback clicked();
+    height: Theme.scaled(36px, Theme.ui-scale);
+    width: label.preferred-width + Theme.scaled(36px, Theme.ui-scale);
+    border-radius: Theme.scaled(18px, Theme.ui-scale);
+    background: ta.pressed ? Theme.accent.darker(20%) : ta.has-hover ? Theme.accent.brighter(10%) : Theme.accent;
+    animate background { duration: 120ms; }
+    ta := TouchArea { clicked => { root.clicked(); } }
+    label := Text {
+        text: root.text;
+        color: white;
+        font-size: Theme.scaled(11px, Theme.ui-scale);
+        font-weight: 700;
+        letter-spacing: Theme.scaled(1px, Theme.ui-scale);
+    }
+}
+component Modal inherits Rectangle {
+    in property <length> card-width: Theme.scaled(520px, Theme.ui-scale);
+    callback dismiss();
+    background: Theme.scrim;
+    TouchArea { clicked => { root.dismiss(); } }
+    Rectangle {
+        width: min(root.card-width, root.width - Theme.scaled(48px, Theme.ui-scale));
+        height: min(content.preferred-height, root.height - Theme.scaled(96px, Theme.ui-scale));
+        x: (root.width - self.width) / 2;
+        y: max(Theme.scaled(48px, Theme.ui-scale), (root.height - self.height) / 2 - Theme.scaled(40px, Theme.ui-scale));
+        border-radius: Theme.scaled(24px, Theme.ui-scale);
+        background: Theme.surface;
+        border-width: Theme.scaled(1px, Theme.ui-scale);
+        border-color: Theme.line;
+        drop-shadow-blur: Theme.scaled(32px, Theme.ui-scale);
+        drop-shadow-color: Theme.shadow;
+        clip: true;
+        TouchArea {}
+        sv := ScrollView {
+            content := VerticalLayout {
+                width: sv.visible-width;
+                padding: Theme.scaled(24px, Theme.ui-scale);
+                spacing: Theme.scaled(14px, Theme.ui-scale);
+                @children
+            }
+        }
+    }
+}
+
+component ModalTitle inherits Text {
+    color: Theme.text;
+    font-family: Theme.dot-font;
+    font-size: Theme.scaled(30px, Theme.ui-scale);
+    font-weight: 900;
+}
+component ChoiceRow inherits Rectangle {
+    in property <string> text;
+    in property <bool> selected;
+    callback clicked();
+    height: Theme.scaled(36px, Theme.ui-scale);
+    border-radius: Theme.scaled(12px, Theme.ui-scale);
+    background: ta.has-hover ? Theme.surface-hi : transparent;
+    ta := TouchArea { clicked => { root.clicked(); } }
+    HorizontalLayout {
+        padding-left: Theme.scaled(12px, Theme.ui-scale);
+        spacing: Theme.scaled(12px, Theme.ui-scale);
+        Rectangle {
+            y: (parent.height - self.height) / 2;
+            width: Theme.scaled(14px, Theme.ui-scale);
+            height: Theme.scaled(14px, Theme.ui-scale);
+            border-radius: Theme.scaled(7px, Theme.ui-scale);
+            border-width: Theme.scaled(1.5px, Theme.ui-scale);
+            border-color: root.selected ? Theme.accent : Theme.muted;
+            Rectangle {
+                width: root.selected ? Theme.scaled(6px, Theme.ui-scale) : Theme.scaled(0px, Theme.ui-scale);
+                height: self.width;
+                border-radius: Theme.scaled(3px, Theme.ui-scale);
+                background: Theme.accent;
+            }
+        }
+        Text {
+            text: root.text;
+            color: root.selected ? Theme.text : Theme.text-2;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+}
+
+component NewTaskModal inherits Modal {
+    in property <[ProjectItem]> projects;
+    in-out property <int> project: -1;
+    callback create(string, int);
+
+    ModalTitle { text: Lang.t("new.title"); }
+    title-field := Field {
+        placeholder: Lang.t("new.placeholder");
+        init => { self.focus(); }
+        accepted => { root.submit(); }
+    }
+    Label { text: Lang.t("new.project"); }
+    ScrollView {
+        height: min(Theme.scaled(220px, Theme.ui-scale), Theme.scaled(40px, Theme.ui-scale) * (root.projects.length + 1));
+        VerticalLayout {
+            spacing: Theme.scaled(2px, Theme.ui-scale);
+            alignment: start;
+            ChoiceRow {
+                text: Lang.t("new.none");
+                selected: root.project == -1;
+                clicked => { root.project = -1; }
+            }
+            for p in root.projects: ChoiceRow {
+                text: "# " + p.name;
+                selected: root.project == p.idx;
+                clicked => { root.project = p.idx; }
+            }
+        }
+    }
+    HorizontalLayout {
+        spacing: Theme.scaled(8px, Theme.ui-scale);
+        alignment: end;
+        Chip {
+            text: Lang.t("new.cancel");
+            clicked => { root.dismiss(); }
+        }
+        PrimaryButton {
+            text: Lang.t("new.add");
+            opacity: title-field.text == "" ? 0.5 : 1;
+            clicked => { root.submit(); }
+        }
+    }
+
+    function submit() {
+        if (title-field.text != "") {
+            root.create(title-field.text, root.project);
+        }
+    }
+}
+
+component SearchModal inherits Modal {
+    in property <[SearchGroup]> results;
+    callback search(string);
+    callback open(int);
+    card-width: Theme.scaled(620px, Theme.ui-scale);
+
+    Field {
+        placeholder: Lang.t("search.placeholder");
+        init => { self.focus(); }
+        edited(text) => { root.search(text); }
+        accepted => {
+            if (root.results.length > 0 && root.results[0].tasks.length > 0) {
+                root.open(root.results[0].tasks[0].id);
+            }
+        }
+    }
+    sv := ScrollView {
+        height: Theme.scaled(380px, Theme.ui-scale);
+        VerticalLayout {
+            width: sv.visible-width;
+            spacing: Theme.scaled(2px, Theme.ui-scale);
+            alignment: start;
+            if root.results.length == 0: Text {
+                text: Lang.t("search.none");
+                color: Theme.muted;
+            }
+            for g in root.results: VerticalLayout {
+                spacing: Theme.scaled(2px, Theme.ui-scale);
+                HorizontalLayout {
+                    padding-top: Theme.scaled(12px, Theme.ui-scale);
+                    padding-bottom: Theme.scaled(4px, Theme.ui-scale);
+                    padding-left: Theme.scaled(6px, Theme.ui-scale);
+                    spacing: Theme.scaled(8px, Theme.ui-scale);
+                    Image {
+                        source: @image-url("icons/hash.svg");
+                        colorize: Theme.muted;
+                        width: Theme.scaled(13px, Theme.ui-scale);
+                        height: Theme.scaled(13px, Theme.ui-scale);
+                        y: (parent.height - self.height) / 2;
+                    }
+                    Label { text: g.project; }
+                }
+                for t in g.tasks: Rectangle {
+                    height: Theme.scaled(38px, Theme.ui-scale);
+                    border-radius: Theme.scaled(12px, Theme.ui-scale);
+                    background: hit-ta.has-hover ? Theme.surface-hi : transparent;
+                    hit-ta := TouchArea { clicked => { root.open(t.id); } }
+                    HorizontalLayout {
+                        padding-left: Theme.scaled(28px, Theme.ui-scale);
+                        spacing: Theme.scaled(10px, Theme.ui-scale);
+                        Rectangle {
+                            y: (parent.height - self.height) / 2;
+                            width: Theme.scaled(8px, Theme.ui-scale);
+                            height: Theme.scaled(8px, Theme.ui-scale);
+                            border-radius: Theme.scaled(4px, Theme.ui-scale);
+                            border-width: Theme.scaled(1.5px, Theme.ui-scale);
+                            border-color: t.done ? Theme.accent : Theme.muted;
+                            background: t.done ? Theme.accent : transparent;
+                        }
+                        Text {
+                            text: t.title;
+                            color: t.done ? Theme.muted : Theme.text;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+component DetailModal inherits Modal {
+    in property <TaskDetail> task;
+    callback toggle();
+    callback set-title(string);
+    callback set-priority(int);
+    callback set-notes(string);
+    callback add-sub(string);
+    callback toggle-sub(int);
+    callback remove-sub(int);
+    card-width: Theme.scaled(640px, Theme.ui-scale);
+
+    HorizontalLayout {
+        spacing: Theme.scaled(14px, Theme.ui-scale);
+        Check {
+            y: Theme.scaled(5px, Theme.ui-scale);
+            checked: root.task.done;
+            ring: Theme.priority(root.task.priority);
+            toggled => { root.toggle(); }
+        }
+        TextArea {
+            horizontal-stretch: 1;
+            text: root.task.title;
+            enter-mode: "block";
+            font-size: Theme.scaled(20px, Theme.ui-scale);
+            font-weight: 700;
+            pad-x: Theme.scaled(0px, Theme.ui-scale);
+            pad-y: Theme.scaled(2px, Theme.ui-scale);
+            min-h: Theme.scaled(30px, Theme.ui-scale);
+            max-h: Theme.scaled(92px, Theme.ui-scale);
+            edited(t) => { root.set-title(t); }
+        }
+    }
+    if root.task.meta != "": Text {
+        text: root.task.meta;
+        color: Theme.muted;
+        font-size: Theme.scaled(11px, Theme.ui-scale);
+    }
+
+    Label { text: Lang.t("detail.priority"); }
+    HorizontalLayout {
+        spacing: Theme.scaled(8px, Theme.ui-scale);
+        alignment: start;
+        for p in [1, 2, 3, 0]: Chip {
+            text: Lang.t("priority.\{p}");
+            active: root.task.priority == p;
+            clicked => { root.set-priority(p); }
+        }
+    }
+
+    Label { text: Lang.t("detail.notes"); }
+    TextArea {
+        text: root.task.notes;
+        placeholder: Lang.t("detail.notes_placeholder");
+        min-h: Theme.scaled(110px, Theme.ui-scale);
+        max-h: Theme.scaled(260px, Theme.ui-scale);
+        pad-y: Theme.scaled(12px, Theme.ui-scale);
+        border-radius: Theme.scaled(16px, Theme.ui-scale);
+        background: Theme.surface-hi;
+        border-width: Theme.scaled(1px, Theme.ui-scale);
+        border-color: self.focused ? Theme.focus : Theme.line;
+        edited(t) => { root.set-notes(t); }
+    }
+
+    Label { text: Lang.t("detail.subtasks"); }
+    subs-sv := ScrollView {
+        height: min(subs.preferred-height, Theme.scaled(240px, Theme.ui-scale));
+        subs := VerticalLayout {
+            width: subs-sv.visible-width;
+            spacing: Theme.scaled(2px, Theme.ui-scale);
+            alignment: start;
+            for s[i] in root.task.subs: sub-row := Rectangle {
+                border-radius: Theme.scaled(12px, Theme.ui-scale);
+                property <bool> hovered: sub-ta.has-hover || sub-check.hovered || sub-del.hovered;
+                background: self.hovered ? Theme.surface-hi : transparent;
+                sub-ta := TouchArea {}
+                HorizontalLayout {
+                    padding-left: Theme.scaled(10px, Theme.ui-scale);
+                    padding-right: Theme.scaled(2px, Theme.ui-scale);
+                    padding-top: Theme.scaled(8px, Theme.ui-scale);
+                    padding-bottom: Theme.scaled(8px, Theme.ui-scale);
+                    spacing: Theme.scaled(12px, Theme.ui-scale);
+                    sub-check := Check {
+                        checked: s.done;
+                        toggled => { root.toggle-sub(i); }
+                    }
+                    Text {
+                        text: s.title;
+                        color: s.done ? Theme.muted : Theme.text;
+                        horizontal-stretch: 1;
+                        wrap: word-wrap;
+                    }
+                    sub-del := IconButton {
+                        y: -8px;
+                        icon: @image-url("icons/close.svg");
+                        opacity: sub-row.hovered ? 1 : 0;
+                        clicked => { root.remove-sub(i); }
+                    }
+                }
+            }
+        }
+    }
+    Field {
+        height: Theme.scaled(36px, Theme.ui-scale);
+        placeholder: Lang.t("detail.sub_placeholder");
+        accepted(text) => {
+            if (text != "") {
+                root.add-sub(text);
+                self.text = "";
+            }
+        }
+    }
+
+    HorizontalLayout {
+        alignment: end;
+        Chip {
+            text: Lang.t("detail.close");
+            clicked => { root.dismiss(); }
+        }
+    }
+}
+
+component RenameModal inherits Modal {
+    in property <string> name;
+    callback save(string);
+    card-width: Theme.scaled(440px, Theme.ui-scale);
+
+    ModalTitle { text: Lang.t("rename.title"); }
+    name-field := Field {
+        text: root.name;
+        init => { self.focus(); }
+        accepted(text) => { root.save(text); }
+    }
+    HorizontalLayout {
+        spacing: Theme.scaled(8px, Theme.ui-scale);
+        alignment: end;
+        Chip {
+            text: Lang.t("new.cancel");
+            clicked => { root.dismiss(); }
+        }
+        PrimaryButton {
+            text: Lang.t("rename.save");
+            clicked => { root.save(name-field.text); }
+        }
+    }
+}
+
+component MenuItem inherits Rectangle {
+    in property <string> text;
+    in property <bool> danger;
+    callback clicked();
+    height: Theme.scaled(34px, Theme.ui-scale);
+    border-radius: Theme.scaled(10px, Theme.ui-scale);
+    background: ta.has-hover ? (root.danger ? #D7192126 : Theme.surface-hi) : transparent;
+    ta := TouchArea { clicked => { root.clicked(); } }
+    Text {
+        x: Theme.scaled(12px, Theme.ui-scale);
+        height: parent.height;
+        text: root.text;
+        color: root.danger ? Theme.red : Theme.text;
+        vertical-alignment: center;
+    }
+}
+component ProjectMenu inherits Rectangle {
+    in property <length> px;
+    in property <length> py;
+    in property <bool> recent;
+    callback dismiss();
+    callback action(string);
+    TouchArea {
+        clicked => { root.dismiss(); }
+        pointer-event(e) => {
+            if (e.kind == PointerEventKind.down && e.button == PointerEventButton.right) {
+                root.dismiss();
+            }
+        }
+    }
+    Rectangle {
+        width: Theme.scaled(230px, Theme.ui-scale);
+        height: items.preferred-height;
+        x: min(root.px, root.width - self.width - Theme.scaled(8px, Theme.ui-scale));
+        y: min(root.py, root.height - self.height - Theme.scaled(8px, Theme.ui-scale));
+        border-radius: Theme.scaled(16px, Theme.ui-scale);
+        background: Theme.surface;
+        border-width: Theme.scaled(1px, Theme.ui-scale);
+        border-color: Theme.line;
+        drop-shadow-blur: Theme.scaled(24px, Theme.ui-scale);
+        drop-shadow-color: Theme.shadow;
+        TouchArea {}
+        items := VerticalLayout {
+            padding: Theme.scaled(6px, Theme.ui-scale);
+            spacing: Theme.scaled(2px, Theme.ui-scale);
+            MenuItem { text: Lang.t("menu.rename"); clicked => { root.action("rename"); } }
+            MenuItem { text: Lang.t("menu.duplicate"); clicked => { root.action("duplicate"); } }
+            if root.recent: MenuItem { text: Lang.t("menu.unrecent"); clicked => { root.action("unrecent"); } }
+            Rectangle { height: Theme.scaled(1px, Theme.ui-scale); background: Theme.line; }
+            MenuItem { text: Lang.t("menu.trash"); danger: true; clicked => { root.action("trash"); } }
+        }
+    }
+}
+
+component TrashPage inherits Rectangle {
+    in property <[ProjectItem]> items;
+    callback restore(int);
+    callback delete(int);
+    background: Theme.bg;
+
+    VerticalLayout {
+        padding: Theme.scaled(36px, Theme.ui-scale);
+        padding-top: Theme.scaled(28px, Theme.ui-scale);
+        spacing: Theme.scaled(14px, Theme.ui-scale);
+        alignment: start;
+
+        Text {
+            text: Lang.t("nav.trash");
+            color: Theme.text;
+            font-family: Theme.dot-font;
+            font-size: Theme.scaled(44px, Theme.ui-scale);
+            font-weight: 900;
+        }
+        if root.items.length == 0: Text {
+            text: Lang.t("trash.empty");
+            color: Theme.muted;
+        }
+        for p in root.items: Rectangle {
+            height: Theme.scaled(56px, Theme.ui-scale);
+            border-radius: Theme.scaled(16px, Theme.ui-scale);
+            background: Theme.surface;
+            HorizontalLayout {
+                padding-left: Theme.scaled(18px, Theme.ui-scale);
+                padding-right: Theme.scaled(12px, Theme.ui-scale);
+                spacing: Theme.scaled(8px, Theme.ui-scale);
+                Text {
+                    text: "# " + p.name;
+                    color: Theme.text;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                    overflow: elide;
+                }
+                Text {
+                    text: "\{p.count} " + Lang.t("trash.tasks");
+                    color: Theme.muted;
+                    font-size: Theme.scaled(12px, Theme.ui-scale);
+                    vertical-alignment: center;
+                }
+                Rectangle { width: Theme.scaled(8px, Theme.ui-scale); }
+                Chip {
+                    y: (parent.height - self.height) / 2;
+                    text: Lang.t("trash.restore");
+                    clicked => { root.restore(p.idx); }
+                }
+                Chip {
+                    y: (parent.height - self.height) / 2;
+                    text: Lang.t("trash.delete");
+                    clicked => { root.delete(p.idx); }
+                }
+            }
+        }
+    }
+}
+component MapPage inherits Rectangle {
+    in property <string> title;
+    in property <[MapNode]> nodes;
+    in property <[MapEdge]> edges;
+    in property <MapBounds> bounds;
+    callback to-list();
+    callback toggle-chat();
+    callback add-child(int) -> int;
+    callback add-sibling(int) -> int;
+    callback add-at(float, float) -> int;
+    callback rename(int, string);
+    callback delete(int);
+    callback toggle(int);
+    callback collapse(int);
+    callback drop(int, float, float, float, float);
+    callback drag-start(int);
+    callback reset();
+    callback open(int);
+    property <float> zoom: 1;
+    property <float> k: root.zoom * Theme.ui-scale / 100;
+    property <length> pan-x: 40px;
+    property <length> pan-y: 40px;
+    property <int> selected: 0;
+    property <int> editing: -1;
+    property <int> dragging: -1;
+    property <length> drag-dx;
+    property <length> drag-dy;
+    property <float> target-zoom: 1;
+    property <length> anchor-x;
+    property <length> anchor-y;
+    property <length> rest-x;
+    property <length> rest-y;
+    property <bool> gliding;
+    background: Theme.bg;
+    function fit() {
+        if (canvas.width <= 0px || root.bounds.w <= 0) { return; }
+        root.zoom = clamp(min((canvas.width - 120px) / (root.bounds.w * 1px * Theme.ui-scale / 100), (canvas.height - 120px) / (root.bounds.h * 1px * Theme.ui-scale / 100)), 0.3, 1.3);
+        root.pan-x = (canvas.width - root.bounds.w * 1px * root.k) / 2 - root.bounds.x * 1px * root.k;
+        root.pan-y = (canvas.height - root.bounds.h * 1px * root.k) / 2 - root.bounds.y * 1px * root.k;
+        root.target-zoom = root.zoom;
+        root.rest-x = 0px;
+        root.rest-y = 0px;
+    }
+    function place-zoom(z: float, mx: length, my: length) {
+        root.pan-x = mx - (mx - root.pan-x) * z / root.zoom;
+        root.pan-y = my - (my - root.pan-y) * z / root.zoom;
+        root.zoom = z;
+    }
+    function zoom-at(z: float, mx: length, my: length) {
+        root.place-zoom(z, mx, my);
+        root.target-zoom = z;
+    }
+    function glide() {
+        let z = abs(root.target-zoom - root.zoom) < 0.001 ? root.target-zoom : root.zoom + (root.target-zoom - root.zoom) * 0.35;
+        root.place-zoom(z, root.anchor-x, root.anchor-y);
+        let dx = abs(root.rest-x / 1px) < 0.5 ? root.rest-x : root.rest-x * 0.35;
+        let dy = abs(root.rest-y / 1px) < 0.5 ? root.rest-y : root.rest-y * 0.35;
+        root.pan-x += dx;
+        root.pan-y += dy;
+        root.rest-x -= dx;
+        root.rest-y -= dy;
+        root.gliding = root.zoom != root.target-zoom || root.rest-x != 0px || root.rest-y != 0px;
+    }
+
+    Timer {
+        interval: 8ms;
+        running: root.gliding;
+        triggered => { root.glide(); }
+    }
+    function start(id: int) {
+        if (id > 0) {
+            root.selected = id;
+            root.editing = id;
+        }
+    }
+    Timer {
+        interval: 30ms;
+        running: true;
+        triggered => {
+            root.fit();
+            self.running = false;
+        }
+    }
+
+    VerticalLayout {
+        HorizontalLayout {
+            padding: Theme.scaled(36px, Theme.ui-scale);
+            padding-top: Theme.scaled(28px, Theme.ui-scale);
+            padding-bottom: Theme.scaled(12px, Theme.ui-scale);
+            spacing: Theme.scaled(8px, Theme.ui-scale);
+            Text {
+                text: root.title;
+                color: Theme.text;
+                font-family: Theme.dot-font;
+                font-size: Theme.scaled(44px, Theme.ui-scale);
+                font-weight: 900;
+                vertical-alignment: center;
+                overflow: elide;
+                horizontal-stretch: 1;
+            }
+            Chip { y: (parent.height - self.height) / 2; text: Lang.t("view.list"); clicked => { root.to-list(); } }
+            Chip { y: (parent.height - self.height) / 2; text: Lang.t("view.map"); active: true; }
+            Rectangle { width: Theme.scaled(8px, Theme.ui-scale); }
+            Chip {
+                y: (parent.height - self.height) / 2;
+                text: Lang.t("map.add");
+                clicked => { root.start(root.add-child(0)); }
+            }
+            Chip {
+                y: (parent.height - self.height) / 2;
+                text: Lang.t("map.reset");
+                clicked => {
+                    root.reset();
+                    root.fit();
+                }
+            }
+            Chip { y: (parent.height - self.height) / 2; text: Lang.t("map.fit"); clicked => { root.fit(); } }
+            Chip { y: (parent.height - self.height) / 2; text: "\{round(root.zoom * 100)}%"; clicked => { root.zoom-at(1, canvas.width / 2, canvas.height / 2); } }
+            IconButton {
+                y: (parent.height - self.height) / 2;
+                icon: @image-url("icons/chat.svg");
+                clicked => { root.toggle-chat(); }
+            }
+        }
+
+        kb := FocusScope {
+            vertical-stretch: 1;
+            init => { self.focus(); }
+            key-pressed(e) => {
+                if (e.text == Key.Escape && root.editing >= 0) {
+                    root.editing = -1;
+                    self.focus();
+                    return accept;
+                }
+                if (root.editing >= 0) { return reject; }
+                if (e.text == Key.Tab) {
+                    root.start(root.add-child(root.selected));
+                    return accept;
+                }
+                if (e.text == Key.Return) {
+                    root.start(root.add-sibling(root.selected));
+                    return accept;
+                }
+                if (e.text == Key.F2) {
+                    root.editing = root.selected;
+                    return accept;
+                }
+                if ((e.text == Key.Delete || e.text == Key.Backspace) && root.selected > 0) {
+                    root.delete(root.selected);
+                    root.selected = 0;
+                    return accept;
+                }
+                if (e.text == " " && root.selected > 0) {
+                    root.toggle(root.selected);
+                    return accept;
+                }
+                if (e.modifiers.control && e.text == "0") {
+                    root.fit();
+                    return accept;
+                }
+                reject
+            }
+
+            canvas := Rectangle {
+                clip: true;
+                Image {
+                    width: parent.width;
+                    height: parent.height;
+                    source: @image-url("icons/dots.svg");
+                    colorize: Theme.text.with-alpha(0.07);
+                    horizontal-tiling: repeat;
+                    vertical-tiling: repeat;
+                }
+                bg := TouchArea {
+                    property <length> start-x;
+                    property <length> start-y;
+                    property <length> start-pan-x;
+                    property <length> start-pan-y;
+                    pointer-event(e) => {
+                        if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
+                            kb.focus();
+                            root.selected = 0;
+                            root.editing = -1;
+                            self.start-x = self.mouse-x;
+                            self.start-y = self.mouse-y;
+                            root.rest-x = 0px;
+                            root.rest-y = 0px;
+                            root.target-zoom = root.zoom;
+                            self.start-pan-x = root.pan-x;
+                            self.start-pan-y = root.pan-y;
+                        }
+                    }
+                    moved => {
+                        if (self.pressed) {
+                            root.pan-x = self.start-pan-x + self.mouse-x - self.start-x;
+                            root.pan-y = self.start-pan-y + self.mouse-y - self.start-y;
+                        }
+                    }
+                    double-clicked => {
+                        root.start(root.add-at((self.mouse-x - root.pan-x) / 1px / root.k, (self.mouse-y - root.pan-y) / 1px / root.k));
+                    }
+                    scroll-event(e) => {
+                        if (e.modifiers.control) {
+                            root.target-zoom = clamp(root.target-zoom * clamp(pow(1.002332, e.delta-y / 1px), 1 / 1.3, 1.3), 0.25, 2.5);
+                            root.anchor-x = self.mouse-x;
+                            root.anchor-y = self.mouse-y;
+                        } else {
+                            root.rest-x += e.delta-x;
+                            root.rest-y += e.delta-y;
+                        }
+                        root.gliding = true;
+                        accept
+                    }
+                }
+                world := Rectangle {
+                    x: root.pan-x - 100000px;
+                    y: root.pan-y - 100000px;
+                    width: 200000px;
+                    height: 200000px;
+                    transform-scale: root.k;
+                    transform-origin: { x: 100000px, y: 100000px };
+                    for e in root.edges: edge := Path {
+                        property <float> mdx: root.drag-dx / 1px;
+                        property <float> mdy: root.drag-dy / 1px;
+                        property <float> ax: e.x1 + (e.moving == 1 ? self.mdx : 0);
+                        property <float> ay: e.y1 + (e.moving == 1 ? self.mdy : 0);
+                        property <float> bx: e.x2 + (e.moving >= 1 ? self.mdx : 0);
+                        property <float> by: e.y2 + (e.moving >= 1 ? self.mdy : 0);
+                        property <float> left: min(self.ax, self.bx);
+                        property <float> top: min(self.ay, self.by);
+                        property <float> pad: 4;
+                        x: 100000px + self.left * 1px;
+                        y: 100000px + (self.top - self.pad) * 1px;
+                        width: max(1px, abs(self.bx - self.ax) * 1px);
+                        height: (abs(self.by - self.ay) + 2 * self.pad) * 1px;
+                        viewbox-x: 0;
+                        viewbox-y: -self.pad;
+                        viewbox-width: self.width / 1px;
+                        viewbox-height: self.height / 1px;
+                        stroke: Theme.faint;
+                        stroke-width: 1.5px;
+                        fill: transparent;
+                        MoveTo {
+                            x: edge.ax - edge.left;
+                            y: edge.ay - edge.top;
+                        }
+                        CubicTo {
+                            control-1-x: (edge.bx - edge.ax) / 2 + edge.ax - edge.left;
+                            control-1-y: edge.ay - edge.top;
+                            control-2-x: (edge.bx - edge.ax) / 2 + edge.ax - edge.left;
+                            control-2-y: edge.by - edge.top;
+                            x: edge.bx - edge.left;
+                            y: edge.by - edge.top;
+                        }
+                    }
+
+                    for n in root.nodes: node := Rectangle {
+                        property <bool> is-drag: n.moving;
+                        property <bool> is-selected: root.selected == n.id;
+                        property <bool> plus-hover;
+                        property <bool> hovered: node-ta.has-hover || self.plus-hover;
+                        x: 100000px + n.x * 1px + (self.is-drag ? root.drag-dx : 0px);
+                        y: 100000px + n.y * 1px + (self.is-drag ? root.drag-dy : 0px);
+                        width: n.w * 1px;
+                        height: n.h * 1px;
+                        border-radius: self.height / 2;
+                        background: n.root ? Theme.accent : n.done ? Theme.bg : Theme.surface;
+                        border-width: self.is-selected ? 2px : 1px;
+                        border-color: self.is-selected ? (n.root ? Theme.text : Theme.accent) : Theme.line;
+                        drop-shadow-blur: root.dragging == n.id ? 18px : 0px;
+                        drop-shadow-color: Theme.shadow;
+
+                        node-ta := TouchArea {
+                            property <length> start-x;
+                            property <length> start-y;
+                            property <length> paper-x: n.x * 1px + (node.is-drag ? root.drag-dx : 0px) + self.mouse-x;
+                            property <length> paper-y: n.y * 1px + (node.is-drag ? root.drag-dy : 0px) + self.mouse-y;
+                            pointer-event(e) => {
+                                if (e.button != PointerEventButton.left) { return; }
+                                if (e.kind == PointerEventKind.down) {
+                                    kb.focus();
+                                    root.selected = n.id;
+                                    self.start-x = self.paper-x;
+                                    self.start-y = self.paper-y;
+                                }
+                                if (e.kind == PointerEventKind.up && root.dragging == n.id) {
+                                    root.drop(n.id, root.drag-dx / 1px, root.drag-dy / 1px, self.paper-x / 1px, self.paper-y / 1px);
+                                    root.dragging = -1;
+                                    root.drag-dx = 0px;
+                                    root.drag-dy = 0px;
+                                }
+                            }
+                            moved => {
+                                if (!self.pressed || n.root || root.editing == n.id) { return; }
+                                if (root.dragging != n.id && (abs((self.paper-x - self.start-x) / 1px) + abs((self.paper-y - self.start-y) / 1px)) * root.k > 4) {
+                                    root.dragging = n.id;
+                                    root.drag-start(n.id);
+                                }
+                                if (root.dragging == n.id) {
+                                    root.drag-dx = self.paper-x - self.start-x;
+                                    root.drag-dy = self.paper-y - self.start-y;
+                                }
+                            }
+                            double-clicked => { root.editing = n.id; }
+                        }
+
+                        HorizontalLayout {
+                            padding-left: 14px;
+                            padding-right: 18px;
+                            spacing: 8px;
+                            if !n.root: Rectangle {
+                                y: (parent.height - self.height) / 2;
+                                width: 16px;
+                                height: self.width;
+                                border-radius: self.width / 2;
+                                border-width: 1.5px;
+                                border-color: n.done ? Theme.accent : Theme.priority(n.priority);
+                                Rectangle {
+                                    width: n.done ? parent.width * 0.5 : 0px;
+                                    height: self.width;
+                                    border-radius: self.width / 2;
+                                    background: Theme.accent;
+                                }
+                                TouchArea { clicked => { root.toggle(n.id); } }
+                            }
+                            if root.editing != n.id: Text {
+                                text: n.title != "" ? n.title : Lang.t("map.untitled");
+                                color: n.root ? white : n.title == "" || n.done ? Theme.muted : Theme.text;
+                                font-size: (n.root ? 18px : 13px);
+                                font-weight: n.root ? 700 : 400;
+                                vertical-alignment: center;
+                                horizontal-stretch: 1;
+                                wrap: n.root ? no-wrap : word-wrap;
+                                overflow: elide;
+                            }
+                            if root.editing == n.id: TextInput {
+                                text: n.title;
+                                color: n.root ? white : Theme.text;
+                                font-size: (n.root ? 18px : 13px);
+                                font-weight: n.root ? 700 : 400;
+                                vertical-alignment: center;
+                                horizontal-stretch: 1;
+                                selection-background-color: n.root ? Theme.text : Theme.accent;
+                                init => {
+                                    self.focus();
+                                    self.select-all();
+                                }
+                                accepted => {
+                                    if (self.text == "" && n.title == "" && !n.root) {
+                                        root.delete(n.id);
+                                    } else {
+                                        root.rename(n.id, self.text);
+                                    }
+                                    root.editing = -1;
+                                    kb.focus();
+                                }
+                                changed has-focus => {
+                                    if (!self.has-focus && root.editing == n.id) {
+                                        if (self.text == "" && n.title == "" && !n.root) {
+                                            root.delete(n.id);
+                                        } else {
+                                            root.rename(n.id, self.text);
+                                        }
+                                        root.editing = -1;
+                                    }
+                                }
+                            }
+                        }
+                        if (node.hovered || node.is-selected) && root.editing != n.id && root.dragging < 0: Rectangle {
+                            x: parent.width - self.width / 2;
+                            y: (parent.height - self.height) / 2;
+                            width: 22px;
+                            height: self.width;
+                            border-radius: self.width / 2;
+                            background: plus-ta.has-hover ? Theme.accent : Theme.surface-hi;
+                            border-width: 1px;
+                            border-color: Theme.line;
+                            Text {
+                                text: "+";
+                                color: plus-ta.has-hover ? white : Theme.text;
+                                font-size: 14px;
+                                font-weight: 700;
+                            }
+                            plus-ta := TouchArea {
+                                clicked => { root.start(root.add-child(n.id)); }
+                                changed has-hover => { node.plus-hover = self.has-hover; }
+                            }
+                        }
+                        if n.children > 0 && !n.root: Rectangle {
+                            x: parent.width + 14px;
+                            y: (parent.height - self.height) / 2;
+                            width: 20px;
+                            height: self.width;
+                            border-radius: self.width / 2;
+                            background: n.collapsed ? Theme.accent : Theme.surface-hi;
+                            border-width: 1px;
+                            border-color: Theme.line;
+                            Text {
+                                text: n.collapsed ? "\{n.children}" : "−";
+                                color: n.collapsed ? white : Theme.muted;
+                                font-size: 10px;
+                                font-weight: 700;
+                            }
+                            TouchArea { clicked => { root.collapse(n.id); } }
+                        }
+                    }
+                }
+            }
+        }
+
+        HorizontalLayout {
+            padding-left: Theme.scaled(36px, Theme.ui-scale);
+            padding-right: Theme.scaled(36px, Theme.ui-scale);
+            Text {
+                height: Theme.scaled(32px, Theme.ui-scale);
+                text: Lang.t("map.hint");
+                color: Theme.muted;
+                font-size: Theme.scaled(11px, Theme.ui-scale);
+                vertical-alignment: center;
+                overflow: elide;
+            }
+        }
+    }
+}
+
+export component AppWindow inherits Window {
+    in property <[Task]> tasks;
+    in property <[ProjectItem]> projects;
+    in property <[ProjectItem]> recents;
+    in property <[ProjectItem]> trash;
+    in property <string> view: "today";
+    in property <string> view-title;
+    in property <int> current-project: -1;
+    callback add(string);
+    callback toggle(int);
+    callback remove(int);
+    callback select(string);
+    callback add-project(string);
+    in property <[ChatMsg]> chat;
+    in property <bool> chat-busy;
+    in-out property <bool> chat-open;
+    callback chat-send(string);
+    callback chat-clear();
+    callback chat-stop();
+    callback set-due(int, Date);
+    callback clear-due(int);
+    in property <string> lang;
+    in property <string> api-key;
+    in property <string> data-path;
+    callback set-lang(string);
+    callback set-api-key(string);
+    in property <string> provider;
+    in property <string> openrouter-key;
+    in property <string> openrouter-model;
+    callback set-provider(string);
+    callback set-openrouter-key(string);
+    callback set-openrouter-model(string);
+    callback open-data-folder();
+    in property <string> mcp-url;
+    in property <[McpClient]> mcp-clients;
+    in property <string> mcp-error;
+    in property <[QuotaProvider]> quota;
+    in property <string> detect-status;
+    callback toggle-quota(string);
+    callback detect-quota();
+    callback win-drag(length, length);
+    callback win-drag-move(length, length);
+    callback win-minimize();
+    callback win-maximize();
+    callback win-close();
+    callback win-resize(string);
+    property <bool> collapsed;
+    in property <[QuotaStatus]> quota-status;
+    property <int> hover-quota: -1;
+    property <length> hover-x;
+    in property <string> status: "all";
+    in property <string> sort: "created";
+    callback set-status(string);
+    callback cycle-sort();
+    in property <string> cal-title;
+    in property <[CalDay]> cal-days;
+    in property <[string]> cal-weekdays;
+    callback cal-shift(int);
+    callback cal-pick(string);
+    callback toggle-collapse(int);
+    property <bool> page-open: (root.map-mode && root.current-project >= 0) || root.view == "calendar" || root.view == "trash" || root.view == "settings";
+    in property <bool> map-mode;
+    in property <[MapNode]> map-nodes;
+    in property <[MapEdge]> map-edges;
+    in property <MapBounds> map-bounds;
+    callback set-map-mode(bool);
+    callback map-add-child(int) -> int;
+    callback map-add-sibling(int) -> int;
+    callback map-add-at(float, float) -> int;
+    callback map-rename(int, string);
+    callback map-delete(int);
+    callback map-toggle(int);
+    callback map-collapse(int);
+    callback map-drop(int, float, float, float, float);
+    callback map-drag-start(int);
+    callback map-reset();
+    callback map-open(int);
+    in-out property <string> modal;
+    callback create-task(string, int);
+    in property <[SearchGroup]> search-results;
+    callback search(string);
+    callback open-detail(int);
+    in property <TaskDetail> detail;
+    callback detail-toggle();
+    callback detail-title(string);
+    callback detail-priority(int);
+    callback detail-notes(string);
+    callback sub-add(string);
+    callback sub-toggle(int);
+    callback sub-remove(int);
+    property <int> menu-idx: -1;
+    property <bool> menu-recent;
+    property <length> menu-x;
+    property <length> menu-y;
+    callback project-action(string, int);
+    in-out property <int> rename-idx: -1;
+    in property <string> rename-name;
+    callback project-rename(int, string);
+    callback trash-restore(int);
+    callback trash-delete(int);
+    in property <bool> dark: true;
+    in property <color> accent: #D71921;
+    in property <string> accent-hex: "#D71921";
+    in property <int> ui-scale: 100;
+    callback set-dark(bool);
+    callback set-accent(string);
+    callback set-scale(int);
+
+    function apply-theme() {
+        Theme.dark = root.dark;
+        Theme.accent = root.accent;
+        Theme.ui-scale = root.ui-scale;
+        Palette.color-scheme = root.dark ? ColorScheme.dark : ColorScheme.light;
+    }
+    init => { root.apply-theme(); }
+    changed dark => { root.apply-theme(); }
+    changed accent => { root.apply-theme(); }
+    changed ui-scale => { root.apply-theme(); }
+
+    title: Lang.t("app.title");
+    icon: @image-url("icons/ico.svg");
+    no-frame: true;
+    preferred-width: Theme.scaled(1080px, Theme.ui-scale);
+    preferred-height: Theme.scaled(680px, Theme.ui-scale);
+    min-width: Theme.scaled(640px, Theme.ui-scale);
+    min-height: Theme.scaled(420px, Theme.ui-scale);
+    background: Theme.bg;
+    default-font-family: "JetBrains Mono";
+    default-font-size: Theme.scaled(13px, Theme.ui-scale);
+    forward-focus: keys;
+
+    function open-search() {
+        root.search("");
+        root.modal = "search";
+    }
+    keys := FocusScope {
+        VerticalLayout {
+            TitleBar {
+                quota: root.quota-status;
+                quota-hover(i, x, entering) => {
+                    if (entering) {
+                        root.hover-quota = i;
+                        root.hover-x = x;
+                    } else if (root.hover-quota == i) {
+                        root.hover-quota = -1;
+                    }
+                }
+                toggle-sidebar => { root.collapsed = !root.collapsed; }
+                drag(x, y) => { root.win-drag(x, y); }
+                drag-move(x, y) => { root.win-drag-move(x, y); }
+                minimize => { root.win-minimize(); }
+                maximize => { root.win-maximize(); }
+                close => { root.win-close(); }
+            }
+            HorizontalLayout {
+                vertical-stretch: 1;
+                Sidebar {
+                    collapsed: root.collapsed;
+                    view: root.view;
+                    projects: root.projects;
+                    recents: root.recents;
+                    new-task => { root.modal = "new"; }
+                    open-search => { root.open-search(); }
+                    select(v) => { root.select(v); }
+                    add-project(name) => { root.add-project(name); }
+                    project-menu(idx, recent, x, y) => {
+                        root.menu-idx = idx;
+                        root.menu-recent = recent;
+                        root.menu-x = x;
+                        root.menu-y = y;
+                    }
+                }
+
+                Rectangle {
+                    horizontal-stretch: 1;
+                    Image {
+                        visible: !root.page-open;
+                        width: parent.width;
+                        height: parent.height;
+                        source: @image-url("icons/dots.svg");
+                        colorize: Theme.text.with-alpha(0.07);
+                        horizontal-tiling: repeat;
+                        vertical-tiling: repeat;
+                    }
+
+                    VerticalLayout {
+                        visible: !root.page-open;
+                        padding: Theme.scaled(36px, Theme.ui-scale);
+                        padding-top: Theme.scaled(28px, Theme.ui-scale);
+                        spacing: Theme.scaled(18px, Theme.ui-scale);
+
+                        HorizontalLayout {
+                            spacing: Theme.scaled(16px, Theme.ui-scale);
+                            Text {
+                                text: root.view-title;
+                                color: Theme.text;
+                                font-family: Theme.dot-font;
+                                font-size: Theme.scaled(44px, Theme.ui-scale);
+                                font-weight: 900;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                            Text {
+                                text: root.tasks.length < 10 ? "0\{root.tasks.length}" : "\{root.tasks.length}";
+                                color: Theme.accent;
+                                font-family: Theme.dot-font;
+                                font-size: Theme.scaled(44px, Theme.ui-scale);
+                                font-weight: 900;
+                                vertical-alignment: center;
+                                horizontal-stretch: 1;
+                            }
+                            if root.current-project >= 0: Chip {
+                                y: (parent.height - self.height) / 2;
+                                text: Lang.t("view.list");
+                                active: true;
+                            }
+                            if root.current-project >= 0: Chip {
+                                y: (parent.height - self.height) / 2;
+                                text: Lang.t("view.map");
+                                clicked => { root.set-map-mode(true); }
+                            }
+                            if root.current-project >= 0: Rectangle { width: Theme.scaled(8px, Theme.ui-scale); }
+                            for opt in [{ key: "all", label: Lang.t("filter.all") }, { key: "open", label: Lang.t("filter.open") }, { key: "done", label: Lang.t("filter.done") }]: Chip {
+                                y: (parent.height - self.height) / 2;
+                                text: opt.label;
+                                active: root.status == opt.key;
+                                clicked => { root.set-status(opt.key); }
+                            }
+                            Rectangle { width: Theme.scaled(8px, Theme.ui-scale); }
+                            Chip {
+                                y: (parent.height - self.height) / 2;
+                                text: Lang.t("sort.label") + " · " + Lang.t("sort." + root.sort);
+                                clicked => { root.cycle-sort(); }
+                            }
+                            IconButton {
+                                y: (parent.height - self.height) / 2;
+                                icon: @image-url("icons/chat.svg");
+                                tint: root.chat-open ? Theme.accent : Theme.muted;
+                                clicked => { root.chat-open = !root.chat-open; }
+                            }
+                        }
+
+                        Field {
+                            placeholder: Lang.t("task.placeholder");
+                            accepted(text) => {
+                                if (text != "") {
+                                    root.add(text);
+                                    self.text = "";
+                                }
+                            }
+                        }
+
+                        ScrollView {
+                            vertical-stretch: 1;
+                            VerticalLayout {
+                                spacing: Theme.scaled(2px, Theme.ui-scale);
+                                alignment: start;
+                                for task in root.tasks: TaskRow {
+                                    task: task;
+                                    tree: root.current-project >= 0;
+                                    collapse => { root.toggle-collapse(task.id); }
+                                    toggled => { root.toggle(task.id); }
+                                    removed => { root.remove(task.id); }
+                                    open => { root.open-detail(task.id); }
+                                    set-due(d) => { root.set-due(task.id, d); }
+                                    clear-due => { root.clear-due(task.id); }
+                                }
+                            }
+                        }
+
+                        Text {
+                            text: root.view == "filters" ? Lang.t("empty.filters")
+                                : root.tasks.length == 0 ? Lang.t("empty.tasks") : "";
+                            color: Theme.muted;
+                            horizontal-alignment: center;
+                        }
+                    }
+                    if root.map-mode && root.current-project >= 0: MapPage {
+                        title: root.view-title;
+                        nodes: root.map-nodes;
+                        edges: root.map-edges;
+                        bounds: root.map-bounds;
+                        to-list => { root.set-map-mode(false); }
+                        toggle-chat => { root.chat-open = !root.chat-open; }
+                        add-child(id) => { return root.map-add-child(id); }
+                        add-sibling(id) => { return root.map-add-sibling(id); }
+                        add-at(x, y) => { return root.map-add-at(x, y); }
+                        rename(id, t) => { root.map-rename(id, t); }
+                        delete(id) => { root.map-delete(id); }
+                        toggle(id) => { root.map-toggle(id); }
+                        collapse(id) => { root.map-collapse(id); }
+                        drop(id, dx, dy, px, py) => { root.map-drop(id, dx, dy, px, py); }
+                        drag-start(id) => { root.map-drag-start(id); }
+                        reset => { root.map-reset(); }
+                        open(id) => { root.map-open(id); }
+                    }
+
+                    if root.view == "calendar": CalendarPage {
+                        title: root.cal-title;
+                        days: root.cal-days;
+                        weekdays: root.cal-weekdays;
+                        shift(n) => { root.cal-shift(n); }
+                        pick(iso) => { root.cal-pick(iso); }
+                    }
+
+                    if root.view == "trash": TrashPage {
+                        items: root.trash;
+                        restore(i) => { root.trash-restore(i); }
+                        delete(i) => { root.trash-delete(i); }
+                    }
+
+                    if root.view == "settings": SettingsPage {
+                        lang: root.lang;
+                        api-key: root.api-key;
+                        data-path: root.data-path;
+                        provider: root.provider;
+                        openrouter-key: root.openrouter-key;
+                        openrouter-model: root.openrouter-model;
+                        set-lang(l) => { root.set-lang(l); }
+                        set-api-key(k) => { root.set-api-key(k); }
+                        set-provider(p) => { root.set-provider(p); }
+                        set-openrouter-key(k) => { root.set-openrouter-key(k); }
+                        set-openrouter-model(m) => { root.set-openrouter-model(m); }
+                        open-data-folder => { root.open-data-folder(); }
+                        mcp-url: root.mcp-url;
+                        mcp-clients: root.mcp-clients;
+                        dark: root.dark;
+                        accent: root.accent;
+                        accent-hex: root.accent-hex;
+                        ui-scale: root.ui-scale;
+                        set-dark(d) => { root.set-dark(d); }
+                        set-accent(h) => { root.set-accent(h); }
+                        set-scale(p) => { root.set-scale(p); }
+                        mcp-error: root.mcp-error;
+                        quota: root.quota;
+                        detect-status: root.detect-status;
+                        toggle-quota(id) => { root.toggle-quota(id); }
+                        detect-quota => { root.detect-quota(); }
+                    }
+                }
+
+                if root.chat-open: ChatPanel {
+                    messages: root.chat;
+                    busy: root.chat-busy;
+                    send(t) => { root.chat-send(t); }
+                    stop => { root.chat-stop(); }
+                    clear => { root.chat-clear(); }
+                    close => { root.chat-open = false; }
+                }
+            }
+        }
+        if root.modal == "new": NewTaskModal {
+            projects: root.projects;
+            project: root.current-project;
+            dismiss => { root.modal = ""; }
+            create(title, project) => {
+                root.create-task(title, project);
+                root.modal = "";
+            }
+        }
+        if root.modal == "search": SearchModal {
+            results: root.search-results;
+            dismiss => { root.modal = ""; }
+            search(q) => { root.search(q); }
+            open(id) => { root.open-detail(id); }
+        }
+        if root.modal == "detail": DetailModal {
+            task: root.detail;
+            dismiss => { root.modal = ""; }
+            toggle => { root.detail-toggle(); }
+            set-title(t) => { root.detail-title(t); }
+            set-priority(p) => { root.detail-priority(p); }
+            set-notes(n) => { root.detail-notes(n); }
+            add-sub(t) => { root.sub-add(t); }
+            toggle-sub(i) => { root.sub-toggle(i); }
+            remove-sub(i) => { root.sub-remove(i); }
+        }
+        if root.modal == "rename": RenameModal {
+            name: root.rename-name;
+            dismiss => { root.modal = ""; }
+            save(name) => {
+                if (name != "") { root.project-rename(root.rename-idx, name); }
+                root.modal = "";
+            }
+        }
+        if root.menu-idx >= 0: ProjectMenu {
+            px: root.menu-x;
+            py: root.menu-y;
+            recent: root.menu-recent;
+            dismiss => { root.menu-idx = -1; }
+            action(a) => {
+                root.project-action(a, root.menu-idx);
+                root.menu-idx = -1;
+            }
+        }
+
+        if root.hover-quota >= 0 && root.hover-quota < root.quota-status.length: QuotaCard {
+            x: clamp(root.hover-x - self.width / 2, Theme.scaled(8px, Theme.ui-scale), root.width - self.width - Theme.scaled(8px, Theme.ui-scale));
+            y: Theme.scaled(48px, Theme.ui-scale);
+            q: root.quota-status[root.hover-quota];
+        }
+        ResizeEdge { x: 0; y: 0; width: Theme.scaled(5px, Theme.ui-scale); height: parent.height; direction: "w"; mouse-cursor: ew-resize; resize(d) => { root.win-resize(d); } }
+        ResizeEdge { x: parent.width - Theme.scaled(5px, Theme.ui-scale); y: 0; width: Theme.scaled(5px, Theme.ui-scale); height: parent.height; direction: "e"; mouse-cursor: ew-resize; resize(d) => { root.win-resize(d); } }
+        ResizeEdge { x: 0; y: 0; width: parent.width; height: Theme.scaled(5px, Theme.ui-scale); direction: "n"; mouse-cursor: ns-resize; resize(d) => { root.win-resize(d); } }
+        ResizeEdge { x: 0; y: parent.height - Theme.scaled(5px, Theme.ui-scale); width: parent.width; height: Theme.scaled(5px, Theme.ui-scale); direction: "s"; mouse-cursor: ns-resize; resize(d) => { root.win-resize(d); } }
+        ResizeEdge { x: 0; y: 0; width: Theme.scaled(10px, Theme.ui-scale); height: Theme.scaled(10px, Theme.ui-scale); direction: "nw"; mouse-cursor: nwse-resize; resize(d) => { root.win-resize(d); } }
+        ResizeEdge { x: parent.width - Theme.scaled(10px, Theme.ui-scale); y: 0; width: Theme.scaled(10px, Theme.ui-scale); height: Theme.scaled(10px, Theme.ui-scale); direction: "ne"; mouse-cursor: nesw-resize; resize(d) => { root.win-resize(d); } }
+        ResizeEdge { x: 0; y: parent.height - Theme.scaled(10px, Theme.ui-scale); width: Theme.scaled(10px, Theme.ui-scale); height: Theme.scaled(10px, Theme.ui-scale); direction: "sw"; mouse-cursor: nesw-resize; resize(d) => { root.win-resize(d); } }
+        ResizeEdge { x: parent.width - Theme.scaled(10px, Theme.ui-scale); y: parent.height - Theme.scaled(10px, Theme.ui-scale); width: Theme.scaled(10px, Theme.ui-scale); height: Theme.scaled(10px, Theme.ui-scale); direction: "se"; mouse-cursor: nwse-resize; resize(d) => { root.win-resize(d); } }
+
+        key-pressed(e) => {
+            if (e.text == Key.Escape && (root.modal != "" || root.menu-idx >= 0)) {
+                root.modal = "";
+                root.menu-idx = -1;
+                return accept;
+            }
+            if (e.modifiers.control && (e.text == "l" || e.text == "L" || e.text == "\u{c}")) {
+                root.chat-open = !root.chat-open;
+                return accept;
+            }
+            if (e.modifiers.control && (e.text == "k" || e.text == "K" || e.text == "\u{b}")) {
+                root.open-search();
+                return accept;
+            }
+            if (e.modifiers.control && (e.text == "n" || e.text == "N" || e.text == "\u{e}")) {
+                root.modal = "new";
+                return accept;
+            }
+            reject
+        }
+    }
+}
+export component Tray inherits SystemTrayIcon {
+    callback open();
+    callback quit();
+    icon: @image-url("icons/tray.png");
+    tooltip: "to-dolis";
+    clicked => { root.open(); }
+    Menu {
+        MenuItem {
+            title: Lang.t("tray.open");
+            activated => { root.open(); }
+        }
+        MenuSeparator {}
+        MenuItem {
+            title: Lang.t("tray.quit");
+            activated => { root.quit(); }
+        }
+    }
+}
