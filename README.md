@@ -119,6 +119,10 @@ cargo test      # testes
 
 Para adicionar um idioma, copie `lang/en.json`, traduza os valores e mantenha as mesmas chaves (um teste verifica isso).
 
+## Licença
+
+[PolyForm Noncommercial 1.0.0](LICENSE). Uso pessoal, estudo, pesquisa e uso por organizações sem fins lucrativos são permitidos; uso comercial não é. Para uso comercial, entre em contato.
+
 ## Créditos
 
 Fontes [JetBrains Mono](https://www.jetbrains.com/lp/mono/) e [Doto](https://fonts.google.com/specimen/Doto), ambas sob a SIL Open Font License (licenças em `ui/fonts`).
