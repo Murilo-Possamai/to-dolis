@@ -2,6 +2,7 @@
 name = "to-dolis"
 version = "0.1.0"
 license-file = "LICENSE"
+description = "Offline desktop to-do app with mind map view and an AI assistant"
 edition = "2024"
 
 [dependencies]
