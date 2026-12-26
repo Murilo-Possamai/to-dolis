@@ -165,8 +165,10 @@ struct State {
     save_failed: bool,
     undo: Vec<Data>,
     redo: Vec<Data>,
+    /// Último passo do desfazer, se foi digitação.
     typing: Option<Instant>,
-    same_step: bool,
+    /// A edição em andamento é digitação.
+    typing_now: bool,
     view: String,
     status: String,
     sort: String,
@@ -193,7 +195,7 @@ impl State {
             undo: Vec::new(),
             redo: Vec::new(),
             typing: None,
-            same_step: false,
+            typing_now: false,
             view: "today".into(),
             status: "all".into(),
             sort: "created".into(),
@@ -216,10 +218,13 @@ impl State {
 
     /// Salva o que mudou desde `before` e deixa desfazer. Devolve se algo mudou.
     fn commit(&mut self, before: Data) -> bool {
+        let typing = std::mem::take(&mut self.typing_now);
         if before == self.data {
             return false;
         }
-        if !std::mem::take(&mut self.same_step) || self.undo.is_empty() {
+        let merge = typing && self.typing.is_some_and(|t| t.elapsed() < TYPING_PAUSE);
+        self.typing = typing.then(Instant::now);
+        if !merge || self.undo.is_empty() {
             self.undo.push(before);
             if self.undo.len() > UNDO_LIMIT {
                 self.undo.remove(0);
@@ -230,10 +235,12 @@ impl State {
         true
     }
 
-    /// Chamado antes de cada edição do detalhe: letras seguidas entram no mesmo passo.
-    fn typing_step(&mut self, typing: bool) {
-        self.same_step = typing && self.typing.is_some_and(|t| t.elapsed() < TYPING_PAUSE);
-        self.typing = typing.then(Instant::now);
+    /// O projeto ou filtro aberto pode ter sumido (desfazer, outro computador).
+    fn fix_view(&mut self) {
+        let gone = self.view.starts_with("project:") && current_project_index(self).is_none() || self.view.starts_with("filter:") && self.filter_index().is_none();
+        if gone {
+            self.view = "today".into();
+        }
     }
 
     fn step(&mut self, back: bool) {
@@ -247,6 +254,7 @@ impl State {
         let current = std::mem::replace(&mut self.data, data);
         if back { &mut self.redo } else { &mut self.undo }.push(current);
         self.typing = None;
+        self.fix_view();
         self.save();
     }
 
@@ -842,7 +850,11 @@ fn ask_ai(claude: bool, backend: Option<chat::Backend>, system: &str, prompt: &s
 
 fn show_capture(w: &QuickWindow) {
     let _ = w.show();
-    w.window().with_winit_window(|win| {
+    // A janela nativa só nasce na volta do laço de eventos.
+    let weak = w.as_weak();
+    let _ = slint::spawn_local(async move {
+        let Some(w) = weak.upgrade() else { return };
+        let Ok(win) = w.window().winit_window().await else { return };
         if let Some(m) = win.current_monitor().or_else(|| win.primary_monitor()) {
             let (area, origin, size) = (m.size(), m.position(), win.outer_size());
             let x = origin.x + (area.width as i32 - size.width as i32) / 2;
@@ -873,8 +885,11 @@ fn main() -> Result<(), slint::PlatformError> {
             let mut s = state.borrow_mut();
             let before = persist.then(|| s.data.clone());
             f(&mut s);
-            if let Some(before) = before {
-                s.commit(before);
+            // O aviso com DESFAZER vale só para a última mudança.
+            if before.is_some_and(|b| s.commit(b)) {
+                if let Some(ui) = ui.upgrade() {
+                    ui.set_snack("".into());
+                }
             }
             if let Some(ui) = ui.upgrade() {
                 refresh(&ui, &s, &lang);
@@ -905,6 +920,7 @@ fn main() -> Result<(), slint::PlatformError> {
         let (weak, l) = (ui.as_weak(), lang.clone());
         move |key: &str| {
             if let Some(ui) = weak.upgrade() {
+                ui.set_snack_undo(true);
                 ui.set_snack(views::text(&l, key).into());
             }
         }
@@ -1007,8 +1023,9 @@ fn main() -> Result<(), slint::PlatformError> {
         move |typing: bool, f: &dyn Fn(&mut Stored)| {
             let index = {
                 let mut s = st.borrow_mut();
-                s.typing_step(typing);
-                s.detail.and_then(|id| s.data.task_index(id))
+                let index = s.detail.and_then(|id| s.data.task_index(id));
+                s.typing_now = typing && index.is_some();
+                index
             };
             if let Some(i) = index {
                 e(i, f);
@@ -1034,11 +1051,11 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.on_detail_priority(move |p| ed(false, &|t| t.priority = p.clamp(0, 3) as u8));
     let ed = edit_detail.clone();
     ui.on_detail_notes(move |notes| ed(true, &|t| t.notes = notes.to_string()));
-    let (u, st, l) = (update.clone(), state.clone(), lang.clone());
+    let (u, l) = (update.clone(), lang.clone());
     ui.on_detail_set(move |key, value| {
-        st.borrow_mut().typing_step(true);
         let ok = Cell::new(false);
         u(true, &|s| {
+            s.typing_now = true;
             if let Some(i) = s.detail.and_then(|id| s.data.task_index(id)) {
                 ok.set(views::set_field(&mut s.data, i, &key, &value, now(), &l, s.mdy));
             }
@@ -1239,7 +1256,7 @@ fn main() -> Result<(), slint::PlatformError> {
     let u = update.clone();
     ui.on_set_query(move |q| {
         u(true, &|s| {
-            s.typing_step(true);
+            s.typing_now = true;
             match s.filter_index() {
                 Some(i) => s.data.filters[i].query = q.to_string(),
                 None => s.query = q.to_string(),
@@ -1904,9 +1921,12 @@ fn main() -> Result<(), slint::PlatformError> {
                 if let Some(data) = s.store.changed() {
                     let old = std::mem::replace(&mut s.data, data);
                     s.undo.push(old);
+                    s.redo.clear();
+                    s.typing = None;
+                    s.fix_view();
                     redraw = true;
                 }
-                let mut dirty = false;
+                let mut dirty = s.save_failed;
                 if last_day.replace(Some(now.date())) != Some(now.date()) {
                     redraw = true;
                     dirty |= s.data.auto.roll_overdue && s.data.roll_overdue(now.date());
@@ -1943,6 +1963,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 if let Err(e) = notify::show(&title, &when, open) {
                     eprintln!("notificação: {e}");
                     if let Some(ui) = main_ui.upgrade() {
+                        ui.set_snack_undo(false);
                         ui.set_snack(format!("{title}  {when}").into());
                     }
                 }
@@ -1956,15 +1977,17 @@ fn main() -> Result<(), slint::PlatformError> {
     let tick_timer = slint::Timer::default();
     tick_timer.start(slint::TimerMode::Repeated, Duration::from_secs(5), tick);
 
-    let (st, u) = (state.clone(), update.clone());
+    let (st, u, weak) = (state.clone(), update.clone(), ui.as_weak());
     MCP_HANDLER.with(|h| {
         *h.borrow_mut() = Some(Box::new(move |msg: &serde_json::Value| {
             let resp = {
                 let mut s = st.borrow_mut();
                 let before = s.data.clone();
                 let (resp, changed) = mcp::handle(msg, &mut s.data);
-                if changed {
-                    s.commit(before);
+                if changed && s.commit(before) {
+                    if let Some(ui) = weak.upgrade() {
+                        ui.set_snack("".into());
+                    }
                 }
                 resp
             };
@@ -2082,9 +2105,9 @@ mod tests {
         let mut s = State::new(Store::new(dir.join("tasks.json")), false);
         let edit = |s: &mut State, title: &str, typing: bool| {
             let before = s.data.clone();
-            s.typing_step(typing);
+            s.typing_now = typing;
             s.data.tasks[0].title = title.into();
-            assert!(s.commit(before));
+            s.commit(before);
         };
         let before = s.data.clone();
         s.data.push_task(task("a", "", None));
@@ -2100,8 +2123,29 @@ mod tests {
         assert_eq!(s.data.tasks[0].title, "a");
         s.step(false);
         assert_eq!(s.data.tasks[0].title, "abcd");
-        let same = s.data.clone();
-        assert!(!s.commit(same));
+
+        // Letras que ainda não mudam nada não colam no passo anterior.
+        edit(&mut s, "x", false);
+        for t in ["x", "x", "xy"] {
+            edit(&mut s, t, true);
+        }
+        s.step(true);
+        assert_eq!(s.data.tasks[0].title, "x");
+        // Digitar, outra ação, digitar: três passos.
+        edit(&mut s, "x1", true);
+        edit(&mut s, "x2", false);
+        edit(&mut s, "x3", true);
+        for want in ["x2", "x1", "x", "abcd"] {
+            s.step(true);
+            assert_eq!(s.data.tasks[0].title, want);
+        }
+
+        let before = s.data.clone();
+        s.data.add_project("novo");
+        s.view = "project:0".into();
+        s.commit(before);
+        s.step(true);
+        assert_eq!(s.view, "today");
         let saved = data::load(&dir.join("tasks.json"));
         let _ = fs::remove_dir_all(&dir);
         assert_eq!(saved.tasks[0].title, "abcd");

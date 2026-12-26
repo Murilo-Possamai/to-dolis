@@ -2423,6 +2423,10 @@ component EditField inherits VerticalLayout {
     in property <string> key;
     in property <string> value;
     callback commit(string) -> bool;
+    // Apagar o texto e trocar de projeto só valem ao sair do campo: no meio da digitação perderiam dados.
+    callback hold(string);
+    callback release();
+    property <bool> held;
     property <bool> bad;
     spacing: Theme.scaled(6px, Theme.ui-scale);
     horizontal-stretch: 1;
@@ -2430,6 +2434,11 @@ component EditField inherits VerticalLayout {
         if (!field.focused) { field.text = root.value; }
     }
     function normalize() {
+        if (root.held) {
+            root.held = false;
+            root.bad = !root.commit(field.text);
+            root.release();
+        }
         if (!root.bad) { field.text = root.value; }
     }
     Label { text: Lang.t("detail." + root.key); }
@@ -2438,7 +2447,16 @@ component EditField inherits VerticalLayout {
         placeholder: Lang.t("detail." + root.key + "_hint");
         text: root.value;
         invalid: root.bad;
-        edited(text) => { root.bad = !root.commit(text); }
+        edited(text) => {
+            root.held = text == "" || root.key == "project";
+            if (root.held) {
+                root.bad = false;
+                root.hold(text);
+            } else {
+                root.release();
+                root.bad = !root.commit(text);
+            }
+        }
         accepted => { root.normalize(); }
         changed focused => { if (!self.focused) { root.normalize(); } }
     }
@@ -2494,6 +2512,15 @@ component DetailModal inherits Modal {
     in property <[DetailField]> fields;
     callback set-field(string, string) -> bool;
     callback break-down();
+    property <string> held-key;
+    property <string> held-text;
+    // Fechar com o cursor ainda no campo também salva.
+    public function flush() {
+        if (root.held-key != "") {
+            root.set-field(root.held-key, root.held-text);
+            root.held-key = "";
+        }
+    }
     in property <TaskDetail> task;
     callback toggle();
     callback set-title(string);
@@ -2551,6 +2578,11 @@ component DetailModal inherits Modal {
             key: root.fields[self.at].key;
             value: root.fields[self.at].value;
             commit(v) => { return root.set-field(self.key, v); }
+            hold(v) => {
+                root.held-key = self.key;
+                root.held-text = v;
+            }
+            release => { if (root.held-key == self.key) { root.held-key = ""; } }
         }
     }
 
@@ -3306,6 +3338,7 @@ export component AppWindow inherits Window {
     callback ics-import(string);
     in property <bool> save-failed;
     in-out property <string> snack;
+    in property <bool> snack-undo;
     callback undo(bool);
     Timer {
         interval: 7s;
@@ -3714,8 +3747,12 @@ export component AppWindow inherits Window {
             task: root.detail;
             fields: root.detail-fields;
             set-field(k, v) => { return root.detail-set(k, v); }
-            break-down => { root.open-lines("break"); }
-            dismiss => { root.modal = ""; }
+            break-down => {
+                self.flush();
+                root.open-lines("break");
+            }
+            dismiss => {
+                self.flush(); root.modal = ""; }
             toggle => { root.detail-toggle(); }
             set-title(t) => { root.detail-title(t); }
             set-priority(p) => { root.detail-priority(p); }
@@ -3787,7 +3824,8 @@ export component AppWindow inherits Window {
                     color: root.save-failed ? Theme.red : Theme.text;
                     vertical-alignment: center;
                 }
-                Chip {
+                if root.save-failed || !root.snack-undo: Rectangle { width: Theme.scaled(4px, Theme.ui-scale); }
+                if !root.save-failed && root.snack-undo: Chip {
                     y: (parent.height - self.height) / 2;
                     text: Lang.t("snack.undo");
                     clicked => { root.undo(true); }
