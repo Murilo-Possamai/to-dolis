@@ -270,7 +270,8 @@ fn apply_fields(data: &mut Data, i: usize, args: &Value) -> Result<(), String> {
         data.tasks[i].notes = notes.into();
     }
     if let Some(done) = args.get("done").and_then(Value::as_bool) {
-        data.tasks[i].done = done;
+        let id = data.tasks[i].id;
+        data.set_done(id, done);
     }
     if let Some(p) = args.get("parent").and_then(Value::as_u64) {
         let id = data.tasks[i].id;
@@ -376,7 +377,8 @@ fn call(data: &mut Data, name: &str, args: &Value) -> Result<(String, bool), Str
             let index = args.get("index").and_then(Value::as_u64).ok_or("missing argument: index")? as usize;
             let done = args.get("done").and_then(Value::as_bool).ok_or("missing argument: done")?;
             let c = *data.children(id).get(index).ok_or(format!("task has no child {index}"))?;
-            data.tasks[c].done = done;
+            let child = data.tasks[c].id;
+            data.set_done(child, done);
             data.touch_task(i);
             Ok((pretty(task_json(data, &data.tasks[data.task_index(id).unwrap()])), true))
         }

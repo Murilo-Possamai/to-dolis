@@ -15,6 +15,7 @@ mod chat;
 mod data;
 mod map;
 mod mcp;
+mod quick;
 mod quota;
 
 slint::include_modules!();
@@ -578,8 +579,26 @@ fn main() -> Result<(), slint::PlatformError> {
     };
     let edit_task = Rc::new(edit_task);
 
-    let e = edit_task.clone();
-    ui.on_toggle(move |id| e(id as usize, &|t| t.done = !t.done));
+    let toggle = {
+        let u = update.clone();
+        move |id: u64| {
+            u(true, &|s| {
+                if let Some(i) = s.data.task_index(id) {
+                    let done = !s.data.tasks[i].done;
+                    s.data.set_done(id, done);
+                }
+            })
+        }
+    };
+    let toggle = Rc::new(toggle);
+
+    let (tg, st) = (toggle.clone(), state.clone());
+    ui.on_toggle(move |i| {
+        let id = st.borrow().data.tasks.get(i as usize).map(|t| t.id);
+        if let Some(id) = id {
+            tg(id);
+        }
+    });
 
     let u = update.clone();
     ui.on_remove(move |i| {
@@ -623,8 +642,13 @@ fn main() -> Result<(), slint::PlatformError> {
     };
     let edit_detail = Rc::new(edit_detail);
 
-    let ed = edit_detail.clone();
-    ui.on_detail_toggle(move || ed(&|t| t.done = !t.done));
+    let (tg, st) = (toggle.clone(), state.clone());
+    ui.on_detail_toggle(move || {
+        let id = st.borrow().detail;
+        if let Some(id) = id {
+            tg(id);
+        }
+    });
     let ed = edit_detail.clone();
     ui.on_detail_title(move |title| {
         if !title.trim().is_empty() {
@@ -647,8 +671,8 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.on_sub_toggle(move |n| {
         u(true, &|s| {
             if let Some(c) = s.detail.and_then(|id| s.data.children(id).get(n as usize).copied()) {
-                s.data.tasks[c].done = !s.data.tasks[c].done;
-                s.data.touch_task(c);
+                let (id, done) = (s.data.tasks[c].id, !s.data.tasks[c].done);
+                s.data.set_done(id, done);
             }
         })
     });
@@ -727,15 +751,8 @@ fn main() -> Result<(), slint::PlatformError> {
             }
         })
     });
-    let u = update.clone();
-    ui.on_map_toggle(move |id| {
-        u(true, &|s| {
-            if let Some(i) = s.data.task_index(id as u64) {
-                s.data.tasks[i].done = !s.data.tasks[i].done;
-                s.data.touch_task(i);
-            }
-        })
-    });
+    let tg = toggle.clone();
+    ui.on_map_toggle(move |id| tg(id as u64));
     let u = update.clone();
     ui.on_map_collapse(move |id| {
         u(true, &|s| {
@@ -1265,7 +1282,7 @@ mod tests {
     #[test]
     fn calendar_grid() {
         let d = "2026-12-21";
-        let data = Data { tasks: vec![task("a", "", Some(d)), task("b", "", Some(d)), task("c", "", Some(d)), task("d", "", Some(d))], projects: vec![] };
+        let data = Data { tasks: vec![task("a", "", Some(d)), task("b", "", Some(d)), task("c", "", Some(d)), task("d", "", Some(d))], ..Default::default() };
         let month = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
         let today = NaiveDate::from_ymd_opt(2026, 12, 21).unwrap();
         let days = calendar_days(month, &data, today);
@@ -1281,7 +1298,7 @@ mod tests {
     fn search_groups_by_project_and_skips_trash() {
         let mut data = Data {
             tasks: vec![task("Comprar pão", "", None), task("Pão de queijo", "Casa", None), task("Pão velho", "Lixo", None)],
-            projects: vec![],
+            ..Default::default()
         };
         data.add_project("Casa");
         data.add_project("Lixo");
@@ -1298,7 +1315,7 @@ mod tests {
         let mut t = task("x", "Casa", None);
         t.id = 99;
         t.notes = "algo".into();
-        let mut data = Data { tasks: vec![t], projects: vec![] };
+        let mut data = Data { tasks: vec![t], ..Default::default() };
         let a = data.add_child(99, "a").unwrap();
         data.add_child(99, "b").unwrap();
         let ai = data.task_index(a).unwrap();

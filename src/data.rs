@@ -1,5 +1,6 @@
 
-use chrono::{Local, NaiveDate};
+use crate::quick;
+use chrono::{Local, NaiveDate, NaiveDateTime, NaiveTime, TimeDelta};
 use serde::{Deserialize, Serialize};
 use std::{env, fs, path::Path, path::PathBuf};
 const RECENTS: usize = 4;
@@ -10,7 +11,7 @@ pub struct Sub {
     pub done: bool,
 }
 
-#[derive(Serialize, Deserialize, Clone, Default, Debug)]
+#[derive(Serialize, Deserialize, Clone, Default, Debug, PartialEq)]
 pub struct Stored {
     #[serde(default)]
     pub id: u64,
@@ -32,20 +33,97 @@ pub struct Stored {
     pub offset: Option<[f32; 2]>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub collapsed: bool,
+    /// Hora "HH:MM"; só vale junto com `due`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time: Option<String>,
+    /// Duração em minutos.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub duration: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline: Option<String>,
+    /// Regra de repetição (ver `quick::next_due`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub repeat: String,
+    /// Avisar quantos minutos antes da hora.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remind: Option<u32>,
+    /// Horário do último lembrete mostrado: mudou a data, avisa de novo.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub reminded: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub labels: Vec<String>,
+    /// Coluna "fazendo" do quadro.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub doing: bool,
+    /// Tarefa criada (em linguagem natural) quando esta é concluída.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub then: String,
 }
 
 fn is_false(b: &bool) -> bool {
     !*b
 }
 
-fn is_zero(n: &u8) -> bool {
-    *n == 0
+fn is_zero<T: Default + PartialEq>(n: &T) -> bool {
+    *n == T::default()
 }
 
 impl Stored {
     pub fn due_date(&self) -> Option<NaiveDate> {
         NaiveDate::parse_from_str(self.due.as_deref()?, "%Y-%m-%d").ok()
     }
+
+    pub fn deadline_date(&self) -> Option<NaiveDate> {
+        NaiveDate::parse_from_str(self.deadline.as_deref()?, "%Y-%m-%d").ok()
+    }
+
+    pub fn due_at(&self) -> Option<NaiveDateTime> {
+        let time = NaiveTime::parse_from_str(self.time.as_deref()?, "%H:%M").ok()?;
+        Some(self.due_date()?.and_time(time))
+    }
+
+    /// Chave do lembrete que já deveria ter sido mostrado e ainda não foi.
+    pub fn pending_reminder(&self, now: NaiveDateTime) -> Option<String> {
+        let at = self.due_at()?;
+        let before = self.remind?;
+        let key = format!("{}-{before}", at.format("%Y-%m-%dT%H:%M"));
+        (!self.done && self.reminded != key && now >= at - TimeDelta::minutes(before as i64)).then_some(key)
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Done {
+    pub id: u64,
+    pub title: String,
+    #[serde(default)]
+    pub project: String,
+    /// "AAAA-MM-DDTHH:MM"
+    pub at: String,
+}
+
+impl Done {
+    pub fn day(&self) -> Option<NaiveDate> {
+        NaiveDate::parse_from_str(self.at.get(..10)?, "%Y-%m-%d").ok()
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+pub struct SavedFilter {
+    pub name: String,
+    pub query: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+pub struct Automations {
+    /// Passa as atrasadas para hoje na virada do dia.
+    #[serde(default)]
+    pub roll_overdue: bool,
+    /// Concluir a mãe conclui as filhas.
+    #[serde(default)]
+    pub finish_children: bool,
+    /// Concluir a última filha conclui a mãe.
+    #[serde(default)]
+    pub finish_parent: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -57,7 +135,25 @@ pub struct Project {
     pub trashed: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub map: bool,
+    /// "", "board" ou "table"; o mapa continua em `map`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub mode: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub folder: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub template: bool,
 }
+
+impl Project {
+    pub fn new(name: &str) -> Project {
+        Project { name: name.into(), updated: 0, in_recents: true, trashed: false, map: false, mode: String::new(), folder: String::new(), template: false }
+    }
+
+    pub fn active(&self) -> bool {
+        !self.trashed && !self.template
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum ProjectRepr {
@@ -72,6 +168,12 @@ enum ProjectRepr {
         trashed: bool,
         #[serde(default)]
         map: bool,
+        #[serde(default)]
+        mode: String,
+        #[serde(default)]
+        folder: String,
+        #[serde(default)]
+        template: bool,
     },
 }
 
@@ -82,18 +184,27 @@ fn yes() -> bool {
 impl From<ProjectRepr> for Project {
     fn from(r: ProjectRepr) -> Self {
         match r {
-            ProjectRepr::Name(name) => Project { name, updated: 0, in_recents: true, trashed: false, map: false },
-            ProjectRepr::Full { name, updated, in_recents, trashed, map } => Project { name, updated, in_recents, trashed, map },
+            ProjectRepr::Name(name) => Project::new(&name),
+            ProjectRepr::Full { name, updated, in_recents, trashed, map, mode, folder, template } => {
+                Project { name, updated, in_recents, trashed, map, mode, folder, template }
+            }
         }
     }
 }
 
-#[derive(Serialize, Deserialize, Default)]
+#[derive(Serialize, Deserialize, Default, Clone, PartialEq)]
 pub struct Data {
     #[serde(default)]
     pub tasks: Vec<Stored>,
     #[serde(default)]
     pub projects: Vec<Project>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub filters: Vec<SavedFilter>,
+    /// Conclusões, para os relatórios (sobrevive a tarefas apagadas e recorrentes).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub log: Vec<Done>,
+    #[serde(default)]
+    pub auto: Automations,
 }
 pub fn data_dir() -> PathBuf {
     let base = env::var_os("APPDATA")
@@ -120,11 +231,17 @@ pub fn write_json(path: &Path, value: &impl Serialize) {
     }
 }
 
+fn parse(s: &str) -> Option<Data> {
+    serde_json::from_str(s).or_else(|_| serde_json::from_str(s).map(|tasks| Data { tasks, ..Default::default() })).ok()
+}
+
 pub fn load(path: &Path) -> Data {
     let Ok(s) = fs::read_to_string(path) else { return Data::default() };
-    let mut data = serde_json::from_str(&s)
-        .or_else(|_| serde_json::from_str(&s).map(|tasks| Data { tasks, projects: vec![] }))
-        .unwrap_or_default();
+    let mut data = parse(&s).unwrap_or_else(|| {
+        // Arquivo ilegível: guarda uma cópia antes que o próximo salvamento passe por cima.
+        let _ = fs::copy(path, path.with_extension(format!("ilegivel-{}.json", now())));
+        Data::default()
+    });
     data.ensure_ids();
     data.migrate_subtasks();
     data
@@ -135,6 +252,88 @@ fn now() -> i64 {
 }
 
 impl Data {
+    /// Único caminho para concluir ou reabrir: cuida de recorrência, histórico e automações.
+    pub fn set_done(&mut self, id: u64, done: bool) {
+        self.set_done_at(id, done, Local::now().naive_local());
+    }
+
+    pub fn set_done_at(&mut self, id: u64, done: bool, at: NaiveDateTime) {
+        let Some(i) = self.task_index(id).filter(|&i| self.tasks[i].done != done) else { return };
+        self.touch_task(i);
+        if !done {
+            self.tasks[i].done = false;
+            if let Some(k) = self.log.iter().rposition(|l| l.id == id) {
+                self.log.remove(k);
+            }
+            return;
+        }
+        let t = self.tasks[i].clone();
+        self.log.push(Done { id, title: t.title.clone(), project: t.project.clone(), at: at.format("%Y-%m-%dT%H:%M").to_string() });
+        self.tasks[i].doing = false;
+
+        let today = at.date();
+        let from = t.due_date().unwrap_or(today);
+        let next = (!t.repeat.is_empty()).then(|| quick::next_due(&t.repeat, from, today)).flatten();
+        if let Some(next) = next {
+            self.tasks[i].due = Some(next.to_string());
+            self.tasks[i].deadline = t.deadline_date().map(|d| (d + (next - from)).to_string());
+            for c in self.subtree(id).into_iter().skip(1) {
+                if let Some(k) = self.task_index(c) {
+                    self.tasks[k].done = false;
+                }
+            }
+        } else {
+            self.tasks[i].done = true;
+            if self.auto.finish_children {
+                for c in self.subtree(id).into_iter().skip(1) {
+                    if let Some(k) = self.task_index(c) {
+                        self.tasks[k].done = true;
+                    }
+                }
+            }
+        }
+        if !t.then.trim().is_empty() {
+            self.create_followup(&t, at);
+        }
+        if self.auto.finish_parent && next.is_none() {
+            if let Some(p) = self.parent_of(&t).filter(|p| self.children(*p).iter().all(|&c| self.tasks[c].done)) {
+                self.set_done_at(p, true, at);
+            }
+        }
+    }
+
+    fn create_followup(&mut self, from: &Stored, at: NaiveDateTime) {
+        let names: Vec<&str> = self.projects.iter().filter(|p| p.active()).map(|p| p.name.as_str()).collect();
+        let q = quick::parse(&from.then, at, false, &names);
+        let project = q.project.clone().unwrap_or_else(|| from.project.clone());
+        // Reabrir e concluir de novo não pode criar a mesma tarefa duas vezes.
+        if self.tasks.iter().any(|t| !t.done && t.title == q.title && t.project == project) {
+            return;
+        }
+        let mut new = Stored { project, ..Default::default() };
+        q.apply(&mut new);
+        self.push_task(new);
+    }
+
+    /// Automação: passa as atrasadas para hoje. Devolve se mudou algo.
+    pub fn roll_overdue(&mut self, today: NaiveDate) -> bool {
+        let mut changed = false;
+        for t in self.tasks.iter_mut().filter(|t| !t.done) {
+            if t.due_date().is_some_and(|d| d < today) {
+                t.due = Some(today.to_string());
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    pub fn all_labels(&self) -> Vec<String> {
+        let mut l: Vec<String> = self.tasks.iter().filter(|t| !self.is_hidden(t)).flat_map(|t| t.labels.clone()).collect();
+        l.sort();
+        l.dedup();
+        l
+    }
+
     pub fn ensure_ids(&mut self) {
         let mut next = self.tasks.iter().map(|t| t.id).max().unwrap_or(0);
         for t in self.tasks.iter_mut().filter(|t| t.id == 0) {
@@ -248,7 +447,7 @@ impl Data {
         self.projects.iter().position(|p| p.name == name)
     }
     pub fn is_hidden(&self, t: &Stored) -> bool {
-        !t.project.is_empty() && self.project_index(&t.project).is_some_and(|i| self.projects[i].trashed)
+        !t.project.is_empty() && self.project_index(&t.project).is_some_and(|i| !self.projects[i].active())
     }
     pub fn touch(&mut self, name: &str) {
         if let Some(i) = self.project_index(name) {
@@ -266,14 +465,14 @@ impl Data {
     pub fn add_project(&mut self, name: &str) {
         let name = name.trim();
         if !name.is_empty() && self.project_index(name).is_none() {
-            self.projects.push(Project { name: name.into(), updated: now(), in_recents: true, trashed: false, map: false });
+            self.projects.push(Project { updated: now(), ..Project::new(name) });
         }
     }
     pub fn recents(&self) -> Vec<usize> {
         let mut idx: Vec<usize> = (0..self.projects.len())
             .filter(|&i| {
                 let p = &self.projects[i];
-                !p.trashed && p.in_recents && p.updated > 0
+                p.active() && p.in_recents && p.updated > 0
             })
             .collect();
         idx.sort_by_key(|&i| std::cmp::Reverse(self.projects[i].updated));
@@ -293,11 +492,37 @@ impl Data {
     }
     pub fn duplicate_project(&mut self, i: usize, suffix: &str) {
         let Some(original) = self.projects.get(i).map(|p| p.name.clone()) else { return };
-        let base = format!("{original}{suffix}");
-        let name = (1..)
-            .map(|n| if n == 1 { base.clone() } else { format!("{base} {n}") })
+        let name = self.free_name(&format!("{original}{suffix}"));
+        self.copy_project(&original, &name);
+    }
+
+    /// Guarda uma cópia do projeto como modelo, com tudo em aberto e sem datas.
+    pub fn save_template(&mut self, i: usize, suffix: &str) {
+        let Some(original) = self.projects.get(i).map(|p| p.name.clone()) else { return };
+        let name = self.free_name(&format!("{original}{suffix}"));
+        self.copy_project(&original, &name);
+        self.projects.last_mut().unwrap().template = true;
+        for t in self.tasks.iter_mut().filter(|t| t.project == name) {
+            *t = Stored { done: false, doing: false, due: None, deadline: None, reminded: String::new(), ..t.clone() };
+        }
+    }
+
+    pub fn use_template(&mut self, i: usize, new_name: &str) {
+        let Some(original) = self.projects.get(i).map(|p| p.name.clone()) else { return };
+        let name = self.free_name(new_name.trim());
+        self.copy_project(&original, &name);
+    }
+
+    fn free_name(&self, base: &str) -> String {
+        (1..)
+            .map(|n| if n == 1 { base.to_string() } else { format!("{base} {n}") })
             .find(|n| self.project_index(n).is_none())
-            .unwrap();
+            .unwrap()
+    }
+
+    fn copy_project(&mut self, original: &str, name: &str) {
+        let (original, name) = (original.to_string(), name.to_string());
+        let source = self.project_index(&original).map(|i| self.projects[i].clone());
         let copies: Vec<Stored> = self
             .tasks
             .iter()
@@ -313,6 +538,9 @@ impl Data {
             t.parent = t.parent.and_then(|p| new_ids.get(&p).copied());
         }
         self.add_project(&name);
+        if let (Some(src), Some(new)) = (source, self.projects.last_mut()) {
+            (new.map, new.mode, new.folder) = (src.map, src.mode, src.folder);
+        }
     }
 
     pub fn set_trashed(&mut self, i: usize, trashed: bool) {
@@ -342,7 +570,7 @@ mod tests {
 
     #[test]
     fn ids_are_assigned_and_stay_unique() {
-        let mut d = Data { tasks: vec![task("a", ""), Stored { id: 7, ..task("b", "") }, task("c", "")], projects: vec![] };
+        let mut d = Data { tasks: vec![task("a", ""), Stored { id: 7, ..task("b", "") }, task("c", "")], ..Default::default() };
         d.ensure_ids();
         assert_eq!(d.tasks.iter().map(|t| t.id).collect::<Vec<_>>(), [8, 7, 9]);
         assert_eq!(d.push_task(task("d", "")), 10);
@@ -405,16 +633,101 @@ mod tests {
         assert_eq!(copy_child.parent, Some(copy_root));
     }
 
+    fn at(s: &str) -> NaiveDateTime {
+        NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M").unwrap()
+    }
+
+    #[test]
+    fn done_repeats_logs_and_chains() {
+        let mut d = Data::default();
+        let id = d.push_task(Stored { due: Some("2026-12-14".into()), deadline: Some("2026-12-15".into()), repeat: "week:1".into(), then: "guardar roupa amanhã".into(), ..task("lavar", "") });
+        let sub = d.add_child(id, "separar").unwrap();
+        d.set_done_at(sub, true, at("2026-12-21T09:00"));
+        d.set_done_at(id, true, at("2026-12-21T10:00"));
+        let t = d.tasks[d.task_index(id).unwrap()].clone();
+        // Atrasada uma semana: pula a ocorrência de hoje, que acabou de ser feita.
+        assert_eq!((t.done, t.due.as_deref(), t.deadline.as_deref()), (false, Some("2026-12-28"), Some("2026-12-29")));
+        assert!(!d.tasks[d.task_index(sub).unwrap()].done);
+        assert_eq!(d.log.len(), 2);
+        let next = d.tasks.iter().find(|t| t.title == "guardar roupa").unwrap();
+        assert_eq!(next.due.as_deref(), Some("2026-12-22"));
+
+        let one = d.push_task(task("simples", ""));
+        d.set_done_at(one, true, at("2026-12-21T10:00"));
+        d.set_done_at(one, true, at("2026-12-21T10:01"));
+        assert_eq!(d.log.len(), 3);
+        d.set_done_at(one, false, at("2026-12-21T10:02"));
+        assert_eq!(d.log.len(), 2);
+    }
+
+    #[test]
+    fn automations() {
+        let mut d = Data::default();
+        d.auto = Automations { finish_children: true, finish_parent: true, roll_overdue: true };
+        let root = d.push_task(task("raiz", ""));
+        let (a, b) = (d.add_child(root, "a").unwrap(), d.add_child(root, "b").unwrap());
+        let done = |d: &Data, id| d.tasks[d.task_index(id).unwrap()].done;
+        d.set_done(a, true);
+        assert!(!done(&d, root));
+        d.set_done(b, true);
+        assert!(done(&d, root));
+        let other = d.push_task(Stored { due: Some("2026-01-01".into()), ..task("x", "") });
+        let today = at("2026-12-21T10:00").date();
+        assert!(d.roll_overdue(today) && !d.roll_overdue(today));
+        assert_eq!(d.tasks[d.task_index(other).unwrap()].due.as_deref(), Some("2026-12-21"));
+    }
+
+    #[test]
+    fn reminders_fire_once_per_date() {
+        let mut t = Stored { due: Some("2026-12-21".into()), time: Some("15:00".into()), remind: Some(10), ..task("x", "") };
+        assert_eq!(t.pending_reminder(at("2026-12-21T14:49")), None);
+        t.reminded = t.pending_reminder(at("2026-12-21T14:50")).unwrap();
+        assert_eq!(t.pending_reminder(at("2026-12-21T15:00")), None);
+        t.due = Some("2026-12-22".into());
+        assert_eq!(t.pending_reminder(at("2026-12-21T15:00")), None);
+        assert!(t.pending_reminder(at("2026-12-22T15:00")).is_some());
+    }
+
+    #[test]
+    fn templates_are_hidden_and_reusable() {
+        let mut d = Data::default();
+        d.add_project("Viagem");
+        let id = d.push_task(Stored { due: Some("2026-12-21".into()), done: true, ..task("mala", "Viagem") });
+        d.add_child(id, "meias").unwrap();
+        d.save_template(0, " (modelo)");
+        assert!(d.projects[1].template && d.is_hidden(d.tasks.last().unwrap()));
+        assert_eq!(d.recents(), [0]);
+        d.use_template(1, "Praia");
+        let t = d.tasks.iter().find(|t| t.project == "Praia" && t.title == "mala").unwrap();
+        assert!(!t.done && t.due.is_none() && d.children(t.id).len() == 1);
+        assert!(d.projects[2].active());
+    }
+
+    #[test]
+    fn old_file_is_unchanged_and_broken_file_is_kept() {
+        let dir = env::temp_dir().join(format!("to-dolis-load-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tasks.json");
+        fs::write(&path, r#"{"tasks":[{"id":3,"title":"a","done":true,"project":"P","due":"2026-12-21","priority":2,"notes":"n"}],"projects":[]}"#).unwrap();
+        let d = load(&path);
+        assert_eq!((d.tasks[0].id, d.tasks[0].priority, d.tasks[0].duration), (3, 2, 0));
+        fs::write(&path, "{ quebrado").unwrap();
+        assert!(load(&path).tasks.is_empty());
+        let kept = fs::read_dir(&dir).unwrap().flatten().any(|e| e.file_name().to_string_lossy().contains("ilegivel"));
+        let _ = fs::remove_dir_all(&dir);
+        assert!(kept);
+    }
+
     #[test]
     fn reads_old_project_names() {
         let d: Data = serde_json::from_str(r#"{"tasks": [], "projects": ["Casa", {"name": "Trabalho", "trashed": true}]}"#).unwrap();
-        assert_eq!(d.projects[0], Project { name: "Casa".into(), updated: 0, in_recents: true, trashed: false, map: false });
+        assert_eq!(d.projects[0], Project::new("Casa"));
         assert!(d.projects[1].trashed && d.projects[1].in_recents);
     }
 
     #[test]
     fn rename_duplicate_trash_delete() {
-        let mut d = Data { tasks: vec![task("a", "Casa"), task("b", "Casa"), task("c", "")], projects: vec![] };
+        let mut d = Data { tasks: vec![task("a", "Casa"), task("b", "Casa"), task("c", "")], ..Default::default() };
         d.add_project("Casa");
         d.add_project("Trabalho");
         d.rename_project(0, "Trabalho");
