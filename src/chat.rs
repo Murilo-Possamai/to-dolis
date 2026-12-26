@@ -43,8 +43,26 @@ pub fn tasks_snapshot(data: &Data) -> String {
         .map(|(i, depth)| {
             let t = &data.tasks[i];
             let project = if t.project.is_empty() || depth > 0 { String::new() } else { format!(" #{}", t.project) };
-            let due = t.due.as_ref().map(|d| format!(" (prazo {d})")).unwrap_or_default();
-            format!("{}- [{}] {} (id {}){}{}\n", "  ".repeat(depth), if t.done { "x" } else { " " }, t.title, t.id, project, due)
+            let mut extra = String::new();
+            if let Some(d) = &t.due {
+                extra += &format!(" (data {d}{})", t.time.as_ref().map(|h| format!(" {h}")).unwrap_or_default());
+            }
+            if let Some(d) = &t.deadline {
+                extra += &format!(" (prazo final {d})");
+            }
+            if t.duration > 0 {
+                extra += &format!(" ({} min)", t.duration);
+            }
+            if t.priority > 0 {
+                extra += &format!(" (prioridade {})", ["", "alta", "média", "baixa"][t.priority.min(3) as usize]);
+            }
+            if !t.repeat.is_empty() {
+                extra += &format!(" (repete {})", t.repeat);
+            }
+            for l in &t.labels {
+                extra += &format!(" @{l}");
+            }
+            format!("{}- [{}] {} (id {}){}{}\n", "  ".repeat(depth), if t.done { "x" } else { " " }, t.title, t.id, project, extra)
         })
         .collect()
 }
@@ -88,7 +106,7 @@ pub fn fail(ui: &AppWindow, lang: &HashMap<String, String>, err: String) {
     let text = lang.get(&err).cloned().unwrap_or(err);
     chat.set_row_data(n - 1, ChatMsg { user: false, text: text.into(), error: true });
 }
-pub fn stream(backend: &Backend, system: &str, messages: Vec<Value>, ui: &slint::Weak<AppWindow>, cancel: &Cancel) -> Result<(), String> {
+pub fn stream(backend: &Backend, system: &str, messages: Vec<Value>, on_text: &dyn Fn(String), cancel: &Cancel) -> Result<(), String> {
     let agent: ureq::Agent = ureq::Agent::config_builder().http_status_as_error(false).build().into();
     let resp = match backend {
         Backend::Anthropic { key } => agent
@@ -139,9 +157,7 @@ pub fn stream(backend: &Backend, system: &str, messages: Vec<Value>, ui: &slint:
         }
         let ev: Value = serde_json::from_str(data).map_err(|e| e.to_string())?;
         match parse_event(&ev)? {
-            Some(text) => {
-                let _ = ui.upgrade_in_event_loop(move |ui| append(&ui, &text));
-            }
+            Some(text) => on_text(text),
             None => continue,
         }
     }
@@ -159,7 +175,7 @@ pub fn claude_code(
     system_file: &Path,
     session: Option<&str>,
     prompt: &str,
-    ui: &slint::Weak<AppWindow>,
+    on_text: &dyn Fn(String),
     cancel: &Cancel,
 ) -> Result<Option<String>, String> {
     let mut cmd = Command::new(exe);
@@ -206,11 +222,11 @@ pub fn claude_code(
             Some("stream_event") => {
                 let inner = &ev["event"];
                 if inner["type"] == "message_start" && wrote {
-                    let _ = ui.upgrade_in_event_loop(|ui| append(&ui, "\n\n"));
+                    on_text("\n\n".into());
                 }
                 if let Ok(Some(text)) = parse_event(inner) {
                     wrote = true;
-                    let _ = ui.upgrade_in_event_loop(move |ui| append(&ui, &text));
+                    on_text(text);
                 }
             }
             Some("result") if ev["is_error"] == true => {

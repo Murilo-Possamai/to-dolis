@@ -1,7 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use chrono::{Datelike, Days, Local, Months, NaiveDate};
-use data::{Data, Stored, data_dir, tasks_path, write_json};
+use data::{Data, SavedFilter, Store, Stored, data_dir, write_json};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use slint::winit_030::WinitWindowAccessor;
@@ -9,14 +9,18 @@ use slint::winit_030::winit::window::ResizeDirection;
 use slint::{Model, ModelRc, SharedString, VecModel};
 use std::path::Path;
 use std::cell::{Cell, RefCell};
+use std::time::{Duration, Instant};
 use std::{collections::HashMap, env, fs, path::PathBuf, rc::Rc, sync::Arc};
 
 mod chat;
 mod data;
+mod ics;
 mod map;
 mod mcp;
+mod notify;
 mod quick;
 mod quota;
+mod views;
 
 slint::include_modules!();
 
@@ -47,7 +51,29 @@ struct Config {
     accent: String,
     #[serde(default)]
     ui_scale: u16,
+    /// Pasta do tasks.json; vazia = pasta de dados.
+    #[serde(default)]
+    tasks_folder: String,
+    /// Atalho global da captura rápida; "off" desliga.
+    #[serde(default)]
+    hotkey: String,
 }
+
+impl Config {
+    fn tasks_path(&self) -> PathBuf {
+        let folder = if self.tasks_folder.is_empty() { data_dir() } else { PathBuf::from(&self.tasks_folder) };
+        folder.join("tasks.json")
+    }
+
+    fn hotkey(&self) -> &str {
+        if self.hotkey.is_empty() { DEFAULT_HOTKEY } else { &self.hotkey }
+    }
+}
+
+const DEFAULT_HOTKEY: &str = "Ctrl+Alt+Space";
+const UNDO_LIMIT: usize = 50;
+/// Letras digitadas em sequência viram um passo só do desfazer.
+const TYPING_PAUSE: Duration = Duration::from_millis(1500);
 struct Provider {
     id: &'static str,
     name: &'static str,
@@ -135,12 +161,120 @@ fn quota_rows(config: &Config, detected: &[&str]) -> Vec<QuotaProvider> {
 
 struct State {
     data: Data,
+    store: Store,
+    save_failed: bool,
+    undo: Vec<Data>,
+    redo: Vec<Data>,
+    typing: Option<Instant>,
+    same_step: bool,
     view: String,
     status: String,
     sort: String,
+    sort_desc: bool,
+    /// Tabela nas telas que não são de projeto (os projetos guardam o próprio modo).
+    table: bool,
+    query: String,
     cal_month: NaiveDate,
+    cal_day: NaiveDate,
+    cal_week: bool,
+    closed_folders: Vec<String>,
     detail: Option<u64>,
     map_drag: Option<u64>,
+    /// Datas numéricas em mês/dia (inglês).
+    mdy: bool,
+}
+
+impl State {
+    fn new(mut store: Store, mdy: bool) -> State {
+        State {
+            data: store.load(),
+            store,
+            save_failed: false,
+            undo: Vec::new(),
+            redo: Vec::new(),
+            typing: None,
+            same_step: false,
+            view: "today".into(),
+            status: "all".into(),
+            sort: "created".into(),
+            sort_desc: false,
+            table: false,
+            query: String::new(),
+            cal_month: today().with_day(1).unwrap(),
+            cal_day: today(),
+            cal_week: false,
+            closed_folders: Vec::new(),
+            detail: None,
+            map_drag: None,
+            mdy,
+        }
+    }
+
+    fn save(&mut self) {
+        self.save_failed = !self.store.save(&self.data);
+    }
+
+    /// Salva o que mudou desde `before` e deixa desfazer. Devolve se algo mudou.
+    fn commit(&mut self, before: Data) -> bool {
+        if before == self.data {
+            return false;
+        }
+        if !std::mem::take(&mut self.same_step) || self.undo.is_empty() {
+            self.undo.push(before);
+            if self.undo.len() > UNDO_LIMIT {
+                self.undo.remove(0);
+            }
+        }
+        self.redo.clear();
+        self.save();
+        true
+    }
+
+    /// Chamado antes de cada edição do detalhe: letras seguidas entram no mesmo passo.
+    fn typing_step(&mut self, typing: bool) {
+        self.same_step = typing && self.typing.is_some_and(|t| t.elapsed() < TYPING_PAUSE);
+        self.typing = typing.then(Instant::now);
+    }
+
+    fn step(&mut self, back: bool) {
+        let Some(mut data) = (if back { self.undo.pop() } else { self.redo.pop() }) else { return };
+        // Voltar no tempo não pode repetir lembretes que já apareceram.
+        for t in &mut data.tasks {
+            if let Some(i) = self.data.task_index(t.id) {
+                t.reminded = self.data.tasks[i].reminded.clone();
+            }
+        }
+        let current = std::mem::replace(&mut self.data, data);
+        if back { &mut self.redo } else { &mut self.undo }.push(current);
+        self.typing = None;
+        self.save();
+    }
+
+    fn parse(&self, text: &str) -> quick::Quick {
+        let names: Vec<&str> = self.data.projects.iter().filter(|p| p.active()).map(|p| p.name.as_str()).collect();
+        quick::parse(text, now(), self.mdy, &names)
+    }
+
+    fn filter_index(&self) -> Option<usize> {
+        self.view.strip_prefix("filter:")?.parse().ok().filter(|i| *i < self.data.filters.len())
+    }
+
+    /// Consulta da tela de filtros ou do filtro salvo aberto.
+    fn active_query(&self) -> Option<&str> {
+        if self.view == "filters" {
+            return Some(&self.query);
+        }
+        self.filter_index().map(|i| self.data.filters[i].query.as_str())
+    }
+
+    fn mode(&self) -> &str {
+        match current_project_index(self).map(|i| &self.data.projects[i]) {
+            Some(p) if p.map => "map",
+            Some(p) if !p.mode.is_empty() => &p.mode,
+            None if self.table => "table",
+            _ => "list",
+        }
+    }
 }
 
 fn load_lang(config: &Config) -> (&'static str, HashMap<String, String>) {
@@ -217,11 +351,32 @@ fn current_day(s: &State) -> Option<NaiveDate> {
 
 fn current_project_index(s: &State) -> Option<usize> {
     let i: usize = s.view.strip_prefix("project:")?.parse().ok()?;
-    s.data.projects.get(i).filter(|p| !p.trashed).map(|_| i)
+    s.data.projects.get(i).filter(|p| p.active()).map(|_| i)
 }
 
 fn today() -> NaiveDate {
     Local::now().date_naive()
+}
+
+fn now() -> chrono::NaiveDateTime {
+    Local::now().naive_local()
+}
+
+fn due_label(t: &Stored, today: NaiveDate, lang: &HashMap<String, String>) -> String {
+    let Some(d) = t.due_date() else { return String::new() };
+    let mut out = fmt_due(d, today, lang);
+    if let Some(time) = &t.time {
+        out += &format!(" {time}");
+    }
+    if !t.repeat.is_empty() {
+        out += " ∞";
+    }
+    out
+}
+
+fn is_overdue(t: &Stored, now: chrono::NaiveDateTime) -> bool {
+    let late = |d: Option<NaiveDate>| d.is_some_and(|d| d < now.date());
+    !t.done && (late(t.due_date()) || late(t.deadline_date()) || t.due_at().is_some_and(|a| a < now))
 }
 fn fmt_due(d: NaiveDate, today: NaiveDate, lang: &HashMap<String, String>) -> String {
     let t = |k: &str| lang.get(k).cloned().unwrap_or_default();
@@ -241,10 +396,15 @@ fn fmt_due(d: NaiveDate, today: NaiveDate, lang: &HashMap<String, String>) -> St
     }
 }
 
+fn fmt_day_month(d: NaiveDate, lang: &HashMap<String, String>) -> String {
+    let months = views::text(lang, "date.months");
+    format!("{} {}", d.day(), months.split(' ').nth(d.month0() as usize).unwrap_or_default())
+}
+
 fn to_slint_date(d: NaiveDate) -> Date {
     Date { year: d.year(), month: d.month() as i32, day: d.day() as i32 }
 }
-fn task_meta(data: &Data, t: &Stored, show_project: bool) -> String {
+fn task_meta(data: &Data, t: &Stored, show_project: bool, today: NaiveDate, lang: &HashMap<String, String>) -> String {
     let mut parts = Vec::new();
     if show_project && !t.project.is_empty() {
         parts.push(format!("# {}", t.project));
@@ -252,8 +412,15 @@ fn task_meta(data: &Data, t: &Stored, show_project: bool) -> String {
     let children = data.children(t.id);
     if !children.is_empty() {
         let done = children.iter().filter(|&&c| data.tasks[c].done).count();
-        parts.push(format!("☐ {done}/{}", children.len()));
+        parts.push(format!("□ {done}/{}", children.len()));
     }
+    if let Some(d) = t.deadline_date() {
+        parts.push(format!("{} {}", views::text(lang, "meta.until"), fmt_due(d, today, lang)));
+    }
+    if t.duration > 0 {
+        parts.push(views::fmt_minutes(t.duration));
+    }
+    parts.extend(t.labels.iter().map(|l| format!("@{l}")));
     if !t.notes.trim().is_empty() {
         parts.push("≡".into());
     }
@@ -279,45 +446,70 @@ fn project_item(data: &Data, i: usize) -> ProjectItem {
         count: data.tasks.iter().filter(|t| t.project == *name).count() as i32,
     }
 }
+fn task_row(d: &Data, i: usize, depth: usize, show_project: bool, now: chrono::NaiveDateTime, lang: &HashMap<String, String>) -> Task {
+    let t = &d.tasks[i];
+    let today = now.date();
+    Task {
+        id: i as i32,
+        title: t.title.as_str().into(),
+        done: t.done,
+        due: due_label(t, today, lang).into(),
+        overdue: is_overdue(t, now),
+        pick: to_slint_date(t.due_date().unwrap_or(today)),
+        priority: t.priority as i32,
+        meta: task_meta(d, t, show_project, today, lang).into(),
+        depth: depth as i32,
+        has_children: !d.children(t.id).is_empty(),
+        collapsed: t.collapsed,
+        project: t.project.as_str().into(),
+        deadline: t.deadline_date().map(|x| fmt_due(x, today, lang)).unwrap_or_default().into(),
+        duration: if t.duration > 0 { views::fmt_minutes(t.duration).into() } else { SharedString::new() },
+    }
+}
+
+/// Linhas da barra lateral: pastas com seus projetos e depois os projetos soltos.
+fn side_rows(d: &Data, closed: &[String]) -> Vec<SideRow> {
+    let active: Vec<usize> = (0..d.projects.len()).filter(|&i| d.projects[i].active()).collect();
+    let mut folders: Vec<&str> = active.iter().map(|&i| d.projects[i].folder.as_str()).filter(|f| !f.is_empty()).collect();
+    folders.sort_by_key(|f| f.to_lowercase());
+    folders.dedup();
+    let row = |i: usize, inside: bool| SideRow { header: false, name: d.projects[i].name.as_str().into(), idx: i as i32, inside, closed: false };
+    let mut out = Vec::new();
+    for f in folders {
+        let is_closed = closed.iter().any(|c| c == f);
+        out.push(SideRow { header: true, name: f.into(), idx: -1, inside: false, closed: is_closed });
+        if !is_closed {
+            out.extend(active.iter().filter(|&&i| d.projects[i].folder == f).map(|&i| row(i, true)));
+        }
+    }
+    out.extend(active.iter().filter(|&&i| d.projects[i].folder.is_empty()).map(|&i| row(i, false)));
+    out
+}
+
 fn refresh(ui: &AppWindow, s: &State, lang: &HashMap<String, String>) {
-    let today = today();
+    let now = now();
+    let today = now.date();
     let project = current_project_index(s);
     let project_name = project.map(|i| s.data.projects[i].name.as_str());
     let day = current_day(s);
+    let query = s.active_query();
+    let mode = s.mode().to_string();
     let d = &s.data;
-    let mut visible: Vec<(usize, &Stored, Option<NaiveDate>)> = d
-        .tasks
-        .iter()
-        .enumerate()
-        .filter(|(_, t)| !d.is_hidden(t))
-        .map(|(i, t)| (i, t, t.due_date()))
-        .filter(|(_, t, due)| match s.view.as_str() {
-            "today" => due.map_or(d.parent_of(t).is_none(), |x| x <= today),
-            "upcoming" => due.is_some_and(|d| d > today),
-            _ if day.is_some() => *due == day,
-            _ if project_name.is_some() => project_name == Some(t.project.as_str()),
-            _ => false,
-        })
-        .filter(|(_, t, _)| match s.status.as_str() {
-            "open" => !t.done,
-            "done" => t.done,
-            _ => true,
-        })
-        .collect();
-    match s.sort.as_str() {
-        "date" => visible.sort_by_key(|(_, _, due)| (due.is_none(), *due)),
-        "alpha" => visible.sort_by_key(|(_, t, _)| t.title.to_lowercase()),
-        _ if s.view == "upcoming" => visible.sort_by_key(|(_, _, due)| *due),
-        _ => {}
-    }
+    let sort = if s.sort == "created" && matches!(s.view.as_str(), "today" | "upcoming") { "date" } else { s.sort.as_str() };
+    let compare = |a: &Stored, b: &Stored| views::compare(a, b, sort, s.sort_desc);
+    let status_ok = |t: &Stored| match s.status.as_str() {
+        "open" => !t.done,
+        "done" => t.done,
+        _ => true,
+    };
     let rows: Vec<(usize, usize)> = match project_name {
-        Some(name) => {
+        Some(name) if mode == "list" => {
             let roots: Vec<usize> = (0..d.tasks.len())
                 .filter(|&i| d.tasks[i].project == name && d.parent_of(&d.tasks[i]).is_none())
                 .collect();
             let mut out = Vec::new();
             let mut skip_below: Option<usize> = None;
-            for (i, depth) in d.tree_order(&roots, true) {
+            for (i, depth) in d.tree_order_by(&roots, true, &compare) {
                 if skip_below.is_some_and(|sd| depth > sd) {
                     continue;
                 }
@@ -331,31 +523,57 @@ fn refresh(ui: &AppWindow, s: &State, lang: &HashMap<String, String>) {
             }
             out
         }
-        None => visible.iter().map(|(i, _, _)| (*i, 0)).collect(),
+        _ => {
+            let mut visible: Vec<usize> = (0..d.tasks.len())
+                .filter(|&i| {
+                    let t = &d.tasks[i];
+                    let due = t.due_date();
+                    let shown = match s.view.as_str() {
+                        "today" => due.map_or(d.parent_of(t).is_none(), |x| x <= today) || t.deadline_date().is_some_and(|x| x <= today),
+                        "upcoming" => due.is_some_and(|x| x > today) || t.deadline_date().is_some_and(|x| x > today),
+                        _ if day.is_some() => due == day,
+                        _ if project_name.is_some() => project_name == Some(t.project.as_str()),
+                        _ => query.is_some_and(|q| quick::matches(q, d, t, today)),
+                    };
+                    shown && !d.is_hidden(t) && status_ok(t)
+                })
+                .collect();
+            visible.sort_by(|a, b| compare(&d.tasks[*a], &d.tasks[*b]));
+            visible.into_iter().map(|i| (i, 0)).collect()
+        }
     };
-    let tasks: Vec<Task> = rows
-        .into_iter()
-        .map(|(i, depth)| {
-            let t = &d.tasks[i];
-            let due = t.due_date();
-            Task {
-                id: i as i32,
-                title: t.title.as_str().into(),
-                done: t.done,
-                due: due.map(|x| fmt_due(x, today, lang)).unwrap_or_default().into(),
-                overdue: !t.done && due.is_some_and(|x| x < today),
-                pick: to_slint_date(due.unwrap_or(today)),
-                priority: t.priority as i32,
-                meta: task_meta(d, t, project.is_none()).into(),
-                depth: depth as i32,
-                has_children: !d.children(t.id).is_empty(),
-                collapsed: t.collapsed,
-            }
-        })
-        .collect();
+    let tasks: Vec<Task> = rows.into_iter().map(|(i, depth)| task_row(d, i, depth, project.is_none(), now, lang)).collect();
     sync(&ui.get_tasks(), tasks);
-    let map_mode = project.is_some_and(|i| d.projects[i].map);
-    ui.set_map_mode(map_mode);
+    ui.set_mode(mode.as_str().into());
+    ui.set_query(query.unwrap_or_default().into());
+    ui.set_current_filter(s.filter_index().map_or(-1, |i| i as i32));
+    ui.set_sort_desc(s.sort_desc);
+    ui.set_save_failed(s.save_failed);
+    sync(&ui.get_saved_filters(), d.filters.iter().map(|f| f.name.as_str().into()).collect());
+    sync(&ui.get_labels(), d.all_labels().into_iter().map(SharedString::from).collect());
+    sync(&ui.get_project_rows(), side_rows(d, &s.closed_folders));
+    sync(&ui.get_templates(), (0..d.projects.len()).filter(|&i| d.projects[i].template && !d.projects[i].trashed).map(|i| project_item(d, i)).collect());
+    ui.set_auto_roll(d.auto.roll_overdue);
+    ui.set_auto_children(d.auto.finish_children);
+    ui.set_auto_parent(d.auto.finish_parent);
+
+    if let (true, Some(name)) = (mode == "board", project_name) {
+        let column = |col: usize| -> Vec<Task> {
+            let mut c: Vec<usize> = (0..d.tasks.len())
+                .filter(|&i| {
+                    let t = &d.tasks[i];
+                    let at = if t.done { 2 } else { t.doing as usize };
+                    t.project == name && d.parent_of(t).is_none() && at == col
+                })
+                .collect();
+            c.sort_by(|a, b| compare(&d.tasks[*a], &d.tasks[*b]));
+            c.into_iter().map(|i| task_row(d, i, 0, false, now, lang)).collect()
+        };
+        sync(&ui.get_board_todo(), column(0));
+        sync(&ui.get_board_doing(), column(1));
+        sync(&ui.get_board_done(), column(2));
+    }
+    let map_mode = mode == "map";
     if let (true, Some(name)) = (map_mode, project_name) {
         let l = map::layout(d, name);
         let dragged = s.map_drag.map(|id| d.subtree(id)).unwrap_or_default();
@@ -401,7 +619,7 @@ fn refresh(ui: &AppWindow, s: &State, lang: &HashMap<String, String>) {
         ui.set_map_bounds(MapBounds { x: bx, y: by, w: bw, h: bh });
     }
 
-    let alive: Vec<ProjectItem> = (0..d.projects.len()).filter(|&i| !d.projects[i].trashed).map(|i| project_item(d, i)).collect();
+    let alive: Vec<ProjectItem> = (0..d.projects.len()).filter(|&i| d.projects[i].active()).map(|i| project_item(d, i)).collect();
     sync(&ui.get_projects(), alive);
     sync(&ui.get_recents(), d.recents().into_iter().map(|i| project_item(d, i)).collect());
     sync(&ui.get_trash(), (0..d.projects.len()).filter(|&i| d.projects[i].trashed).map(|i| project_item(d, i)).collect());
@@ -409,6 +627,7 @@ fn refresh(ui: &AppWindow, s: &State, lang: &HashMap<String, String>) {
     let title = match (project_name, day) {
         (Some(p), _) => p.to_string(),
         (_, Some(d)) => fmt_due(d, today, lang),
+        _ if s.filter_index().is_some() => d.filters[s.filter_index().unwrap()].name.clone(),
         _ => lang.get(&format!("nav.{}", s.view)).cloned().unwrap_or_default(),
     };
     ui.set_view(s.view.as_str().into());
@@ -418,8 +637,12 @@ fn refresh(ui: &AppWindow, s: &State, lang: &HashMap<String, String>) {
     ui.set_sort(s.sort.as_str().into());
 
     if let Some(t) = s.detail.and_then(|id| d.task_index(id)).map(|i| &d.tasks[i]) {
-        let due = t.due_date().map(|x| fmt_due(x, today, lang));
-        let meta = [(!t.project.is_empty()).then(|| format!("# {}", t.project)), due].into_iter().flatten().collect::<Vec<_>>().join("   ");
+        let meta = d.parent_of(t).and_then(|p| d.task_index(p)).map(|p| format!("▸ {}", d.tasks[p].title)).unwrap_or_default();
+        let fields: Vec<DetailField> = ["when", "project", "deadline", "duration", "repeat", "remind", "labels", "then"]
+            .into_iter()
+            .map(|key| DetailField { key: key.into(), value: views::field_value(t, key, lang, s.mdy).into() })
+            .collect();
+        sync(&ui.get_detail_fields(), fields);
         let subs: Vec<Sub> = d.children(t.id).into_iter().map(|c| Sub { title: d.tasks[c].title.as_str().into(), done: d.tasks[c].done }).collect();
         ui.set_detail(TaskDetail {
             title: t.title.as_str().into(),
@@ -434,8 +657,65 @@ fn refresh(ui: &AppWindow, s: &State, lang: &HashMap<String, String>) {
     if s.view == "calendar" {
         let months = lang.get("date.months_full").cloned().unwrap_or_default();
         let month = months.split(" ").nth(s.cal_month.month0() as usize).unwrap_or_default();
-        ui.set_cal_title(format!("{month} {}", s.cal_month.year()).into());
-        ui.set_cal_days(ModelRc::new(VecModel::from(calendar_days(s.cal_month, d, today))));
+        ui.set_cal_week(s.cal_week);
+        if s.cal_week {
+            let monday = s.cal_day - Days::new(s.cal_day.weekday().num_days_from_monday() as u64);
+            let sunday = monday + Days::new(6);
+            ui.set_cal_title(format!("{} – {}", fmt_day_month(monday, lang), fmt_day_month(sunday, lang)).into());
+            ui.set_cal_days(ModelRc::new(VecModel::from(calendar_range(monday, 7, sunday, d, today, true))));
+            let blocks: Vec<CalBlock> = monday
+                .iter_days()
+                .take(7)
+                .enumerate()
+                .flat_map(|(col, day)| views::day_blocks(d, day).into_iter().map(move |b| (col, b)))
+                .map(|(col, b)| CalBlock {
+                    id: b.index as i32,
+                    title: d.tasks[b.index].title.as_str().into(),
+                    time: d.tasks[b.index].time.clone().unwrap_or_default().into(),
+                    done: d.tasks[b.index].done,
+                    priority: d.tasks[b.index].priority as i32,
+                    col: col as i32,
+                    start: b.start as i32,
+                    len: b.len as i32,
+                    lane: b.lane as i32,
+                    lanes: b.lanes as i32,
+                })
+                .collect();
+            ui.set_cal_blocks(ModelRc::new(VecModel::from(blocks)));
+        } else {
+            ui.set_cal_title(format!("{month} {}", s.cal_month.year()).into());
+            ui.set_cal_days(ModelRc::new(VecModel::from(calendar_days(s.cal_month, d, today))));
+        }
+    }
+
+    if s.view == "reports" {
+        let r = views::report(d, today, 14);
+        let bars: Vec<ReportBar> = r
+            .days
+            .iter()
+            .map(|(day, n)| ReportBar { label: format!("{:02}", day.day()).into(), count: *n as i32, today: *day == today })
+            .collect();
+        let recent: Vec<DoneItem> = d
+            .log
+            .iter()
+            .rev()
+            .take(50)
+            .map(|l| {
+                let when = l.day().map(|x| fmt_due(x, today, lang)).unwrap_or_default();
+                let project = if l.project.is_empty() { String::new() } else { format!("# {}   ", l.project) };
+                DoneItem { title: l.title.as_str().into(), meta: format!("{project}{when} {}", l.at.get(11..).unwrap_or_default()).into() }
+            })
+            .collect();
+        let open = d.tasks.iter().filter(|t| !t.done && !d.is_hidden(t));
+        ui.set_report(ReportData {
+            today: r.today as i32,
+            week: r.week as i32,
+            streak: r.streak as i32,
+            overdue: open.filter(|t| is_overdue(t, now)).count() as i32,
+            max: r.days.iter().map(|(_, n)| *n).max().unwrap_or(0).max(1) as i32,
+            bars: ModelRc::new(VecModel::from(bars)),
+            recent: ModelRc::new(VecModel::from(recent)),
+        });
     }
 }
 fn search(data: &Data, query: &str, no_project: &str) -> Vec<SearchGroup> {
@@ -446,7 +726,7 @@ fn search(data: &Data, query: &str, no_project: &str) -> Vec<SearchGroup> {
         }
         t.title.to_lowercase().contains(&q) || t.notes.to_lowercase().contains(&q)
     };
-    let groups = std::iter::once(String::new()).chain(data.projects.iter().filter(|p| !p.trashed).map(|p| p.name.clone()));
+    let groups = std::iter::once(String::new()).chain(data.projects.iter().filter(|p| p.active()).map(|p| p.name.clone()));
     groups
         .filter_map(|project| {
             let hits: Vec<SearchHit> = data
@@ -464,22 +744,28 @@ fn search(data: &Data, query: &str, no_project: &str) -> Vec<SearchGroup> {
         .collect()
 }
 fn calendar_days(month: NaiveDate, data: &Data, today: NaiveDate) -> Vec<CalDay> {
-    const SHOWN: usize = 3;
     let start = month - Days::new(month.weekday().num_days_from_monday() as u64);
-    (0..42)
+    calendar_range(start, 42, month, data, today, false)
+}
+
+/// `untimed`: só as tarefas sem hora (na semana, as com hora viram blocos).
+fn calendar_range(start: NaiveDate, count: u64, month: NaiveDate, data: &Data, today: NaiveDate, untimed: bool) -> Vec<CalDay> {
+    const SHOWN: usize = 3;
+    (0..count)
         .map(|i| {
             let d = start + Days::new(i);
             let tasks: Vec<CalTask> = data
                 .tasks
                 .iter()
-                .filter(|t| t.due_date() == Some(d) && !data.is_hidden(t))
-                .map(|t| CalTask { title: t.title.as_str().into(), done: t.done })
+                .filter(|t| t.due_date() == Some(d) && !data.is_hidden(t) && !(untimed && t.time.is_some()))
+                .map(|t| CalTask { title: t.time.iter().map(String::as_str).chain([t.title.as_str()]).collect::<Vec<_>>().join(" ").into(), done: t.done })
                 .collect();
             let more = tasks.len().saturating_sub(SHOWN) as i32;
             CalDay {
                 day: d.day() as i32,
                 iso: d.to_string().into(),
-                in_month: d.month() == month.month(),
+                weekday: d.weekday().num_days_from_monday() as i32,
+                in_month: untimed || d.month() == month.month(),
                 today: d == today,
                 tasks: ModelRc::new(VecModel::from(tasks.into_iter().take(SHOWN).collect::<Vec<_>>())),
                 more,
@@ -498,6 +784,74 @@ fn open_folder(path: &Path) {
     let _ = std::process::Command::new(program).arg(path).spawn();
 }
 
+fn init_models(ui: &AppWindow) {
+    ui.set_tasks(ModelRc::new(VecModel::<Task>::default()));
+    ui.set_map_nodes(ModelRc::new(VecModel::<MapNode>::default()));
+    ui.set_map_edges(ModelRc::new(VecModel::<MapEdge>::default()));
+    ui.set_projects(ModelRc::new(VecModel::<ProjectItem>::default()));
+    ui.set_recents(ModelRc::new(VecModel::<ProjectItem>::default()));
+    ui.set_trash(ModelRc::new(VecModel::<ProjectItem>::default()));
+    ui.set_templates(ModelRc::new(VecModel::<ProjectItem>::default()));
+    ui.set_project_rows(ModelRc::new(VecModel::<SideRow>::default()));
+    ui.set_saved_filters(ModelRc::new(VecModel::<SharedString>::default()));
+    ui.set_labels(ModelRc::new(VecModel::<SharedString>::default()));
+    ui.set_detail_fields(ModelRc::new(VecModel::<DetailField>::default()));
+    ui.set_board_todo(ModelRc::new(VecModel::<Task>::default()));
+    ui.set_board_doing(ModelRc::new(VecModel::<Task>::default()));
+    ui.set_board_done(ModelRc::new(VecModel::<Task>::default()));
+}
+
+fn api_backend(c: &Config) -> Option<chat::Backend> {
+    let key = |saved: &str, var: &str| Some(saved.to_string()).filter(|k| !k.is_empty()).or_else(|| env::var(var).ok());
+    if c.provider == "openrouter" {
+        key(&c.openrouter_key, "OPENROUTER_API_KEY").map(|key| chat::Backend::OpenRouter {
+            key,
+            model: if c.openrouter_model.is_empty() { chat::DEFAULT_OPENROUTER_MODEL.into() } else { c.openrouter_model.clone() },
+        })
+    } else {
+        key(&c.api_key, "ANTHROPIC_API_KEY").map(|key| chat::Backend::Anthropic { key })
+    }
+}
+
+fn append_to(ui: &slint::Weak<AppWindow>) -> impl Fn(String) + use<> {
+    let ui = ui.clone();
+    move |text| {
+        let _ = ui.upgrade_in_event_loop(move |ui| chat::append(&ui, &text));
+    }
+}
+
+/// Pergunta avulsa à IA configurada, fora da conversa e sem ferramentas. Bloqueia: rodar numa thread.
+fn ask_ai(claude: bool, backend: Option<chat::Backend>, system: &str, prompt: &str) -> Result<String, String> {
+    let out = RefCell::new(String::new());
+    let collect = |t: String| out.borrow_mut().push_str(&t);
+    let cancel = chat::Cancel::default();
+    if claude {
+        let exe = chat::find_claude().ok_or("chat.no_claude")?;
+        let (mcp_config, system_file) = (data_dir().join("claude-empty-mcp.json"), data_dir().join("claude-lines-system.txt"));
+        write_json(&mcp_config, &json!({ "mcpServers": {} }));
+        fs::write(&system_file, system).map_err(|e| e.to_string())?;
+        chat::claude_code(&exe, &mcp_config, &system_file, None, prompt, &collect, &cancel)?;
+    } else {
+        let backend = backend.ok_or("chat.no_key")?;
+        chat::stream(&backend, system, vec![json!({ "role": "user", "content": prompt })], &collect, &cancel)?;
+    }
+    let text = out.into_inner();
+    // Alguns modelos embrulham a resposta num bloco de código.
+    Ok(text.lines().filter(|l| !l.trim_start().starts_with("```")).collect::<Vec<_>>().join("\n").trim_matches('\n').to_string())
+}
+
+fn show_capture(w: &QuickWindow) {
+    let _ = w.show();
+    w.window().with_winit_window(|win| {
+        if let Some(m) = win.current_monitor().or_else(|| win.primary_monitor()) {
+            let (area, origin, size) = (m.size(), m.position(), win.outer_size());
+            let x = origin.x + (area.width as i32 - size.width as i32) / 2;
+            win.set_outer_position(slint::winit_030::winit::dpi::PhysicalPosition::new(x, origin.y + area.height as i32 / 4));
+        }
+        win.focus_window();
+    });
+}
+
 fn main() -> Result<(), slint::PlatformError> {
     let config = Rc::new(RefCell::new(load_config()));
     let port = if config.borrow().mcp_port == 0 { DEFAULT_MCP_PORT } else { config.borrow().mcp_port };
@@ -508,22 +862,8 @@ fn main() -> Result<(), slint::PlatformError> {
     let ui = AppWindow::new()?;
     let (lang_code, lang) = load_lang(&config.borrow());
     let lang = Arc::new(lang);
-    let state = Rc::new(RefCell::new(State {
-        data: data::load(&tasks_path()),
-        view: "today".into(),
-        status: "all".into(),
-        sort: "created".into(),
-        cal_month: today().with_day(1).unwrap(),
-        detail: None,
-        map_drag: None,
-    }));
-
-    ui.set_tasks(ModelRc::new(VecModel::<Task>::default()));
-    ui.set_map_nodes(ModelRc::new(VecModel::<MapNode>::default()));
-    ui.set_map_edges(ModelRc::new(VecModel::<MapEdge>::default()));
-    ui.set_projects(ModelRc::new(VecModel::<ProjectItem>::default()));
-    ui.set_recents(ModelRc::new(VecModel::<ProjectItem>::default()));
-    ui.set_trash(ModelRc::new(VecModel::<ProjectItem>::default()));
+    let state = Rc::new(RefCell::new(State::new(Store::new(config.borrow().tasks_path()), lang_code == "en")));
+    init_models(&ui);
 
     let l = lang.clone();
     ui.global::<Lang>().on_t(move |key| l.get(key.as_str()).map(|s| s.into()).unwrap_or(key));
@@ -531,9 +871,10 @@ fn main() -> Result<(), slint::PlatformError> {
         let (ui, state, lang) = (ui.as_weak(), state.clone(), lang.clone());
         move |persist: bool, f: &dyn Fn(&mut State)| {
             let mut s = state.borrow_mut();
+            let before = persist.then(|| s.data.clone());
             f(&mut s);
-            if persist {
-                write_json(&tasks_path(), &s.data);
+            if let Some(before) = before {
+                s.commit(before);
             }
             if let Some(ui) = ui.upgrade() {
                 refresh(&ui, &s, &lang);
@@ -541,15 +882,41 @@ fn main() -> Result<(), slint::PlatformError> {
         }
     };
     let update = Rc::new(update);
-    let create = |s: &mut State, title: &str, project: String| {
+    let create = |s: &mut State, text: &str, project: String| {
         let due = match s.view.as_str() {
             "today" => Some(today()),
             "upcoming" => today().succ_opt(),
             _ => current_day(s),
         };
-        s.data.push_task(Stored { title: title.trim().into(), project: project.clone(), due: due.map(|d| d.to_string()), ..Default::default() });
+        let q = s.parse(text);
+        let project = q.project.clone().unwrap_or(project);
+        let mut t = Stored { project: project.clone(), due: due.map(|d| d.to_string()), ..Default::default() };
+        q.apply(&mut t);
+        s.data.push_task(t);
         s.data.touch(&project);
     };
+    let (st, l) = (state.clone(), lang.clone());
+    ui.on_quick_preview(move |text| {
+        let s = st.borrow();
+        views::preview(&s.parse(&text), &l, s.mdy).into()
+    });
+
+    let snack = {
+        let (weak, l) = (ui.as_weak(), lang.clone());
+        move |key: &str| {
+            if let Some(ui) = weak.upgrade() {
+                ui.set_snack(views::text(&l, key).into());
+            }
+        }
+    };
+    let snack = Rc::new(snack);
+    let (u, weak) = (update.clone(), ui.as_weak());
+    ui.on_undo(move |back| {
+        u(false, &|s| s.step(back));
+        if let Some(ui) = weak.upgrade() {
+            ui.set_snack("".into());
+        }
+    });
 
     let u = update.clone();
     ui.on_add(move |title| {
@@ -600,14 +967,15 @@ fn main() -> Result<(), slint::PlatformError> {
         }
     });
 
-    let u = update.clone();
+    let (u, sn) = (update.clone(), snack.clone());
     ui.on_remove(move |i| {
         u(true, &|s| {
             if let Some(id) = s.data.tasks.get(i as usize).map(|t| t.id) {
                 s.data.touch_task(i as usize);
                 s.data.delete_task(id);
             }
-        })
+        });
+        sn("snack.deleted");
     });
     let e = edit_task.clone();
     ui.on_toggle_collapse(move |i| e(i as usize, &|t| t.collapsed = !t.collapsed));
@@ -619,7 +987,13 @@ fn main() -> Result<(), slint::PlatformError> {
     });
 
     let e = edit_task.clone();
-    ui.on_clear_due(move |id| e(id as usize, &|t| t.due = None));
+    ui.on_clear_due(move |id| {
+        e(id as usize, &|t| {
+            t.due = None;
+            t.time = None;
+            t.repeat.clear();
+        })
+    });
     let (u, weak) = (update.clone(), ui.as_weak());
     ui.on_open_detail(move |i| {
         u(false, &|s| s.detail = s.data.tasks.get(i as usize).map(|t| t.id));
@@ -630,9 +1004,10 @@ fn main() -> Result<(), slint::PlatformError> {
 
     let edit_detail = {
         let (e, st) = (edit_task.clone(), state.clone());
-        move |f: &dyn Fn(&mut Stored)| {
+        move |typing: bool, f: &dyn Fn(&mut Stored)| {
             let index = {
-                let s = st.borrow();
+                let mut s = st.borrow_mut();
+                s.typing_step(typing);
                 s.detail.and_then(|id| s.data.task_index(id))
             };
             if let Some(i) = index {
@@ -652,13 +1027,24 @@ fn main() -> Result<(), slint::PlatformError> {
     let ed = edit_detail.clone();
     ui.on_detail_title(move |title| {
         if !title.trim().is_empty() {
-            ed(&|t| t.title = title.to_string());
+            ed(true, &|t| t.title = title.to_string());
         }
     });
     let ed = edit_detail.clone();
-    ui.on_detail_priority(move |p| ed(&|t| t.priority = p.clamp(0, 3) as u8));
+    ui.on_detail_priority(move |p| ed(false, &|t| t.priority = p.clamp(0, 3) as u8));
     let ed = edit_detail.clone();
-    ui.on_detail_notes(move |notes| ed(&|t| t.notes = notes.to_string()));
+    ui.on_detail_notes(move |notes| ed(true, &|t| t.notes = notes.to_string()));
+    let (u, st, l) = (update.clone(), state.clone(), lang.clone());
+    ui.on_detail_set(move |key, value| {
+        st.borrow_mut().typing_step(true);
+        let ok = Cell::new(false);
+        u(true, &|s| {
+            if let Some(i) = s.detail.and_then(|id| s.data.task_index(id)) {
+                ok.set(views::set_field(&mut s.data, i, &key, &value, now(), &l, s.mdy));
+            }
+        });
+        ok.get()
+    });
     let u = update.clone();
     ui.on_sub_add(move |title| {
         u(true, &|s| {
@@ -687,11 +1073,22 @@ fn main() -> Result<(), slint::PlatformError> {
         })
     });
     let u = update.clone();
-    ui.on_set_map_mode(move |on| {
-        u(true, &|s| {
-            if let Some(i) = current_project_index(s) {
-                s.data.projects[i].map = on;
+    ui.on_set_mode(move |mode| {
+        u(true, &|s| match current_project_index(s) {
+            Some(i) => {
+                s.data.projects[i].map = mode == "map";
+                s.data.projects[i].mode = if matches!(mode.as_str(), "board" | "table") { mode.to_string() } else { String::new() };
             }
+            None => s.table = mode == "table",
+        })
+    });
+    let u = update.clone();
+    ui.on_board_move(move |i, col| {
+        u(true, &|s| {
+            let Some(id) = s.data.tasks.get(i as usize).map(|t| t.id) else { return };
+            s.data.set_done(id, col == 2);
+            // Uma recorrente concluída já voltou para a primeira coluna.
+            s.data.tasks[i as usize].doing = col == 1;
         })
     });
     let map_create = {
@@ -742,14 +1139,15 @@ fn main() -> Result<(), slint::PlatformError> {
             }
         })
     });
-    let u = update.clone();
+    let (u, sn) = (update.clone(), snack.clone());
     ui.on_map_delete(move |id| {
         u(true, &|s| {
             if let Some(i) = s.data.task_index(id as u64) {
                 s.data.touch_task(i);
                 s.data.delete_task(id as u64);
             }
-        })
+        });
+        sn("snack.deleted");
     });
     let tg = toggle.clone();
     ui.on_map_toggle(move |id| tg(id as u64));
@@ -820,25 +1218,113 @@ fn main() -> Result<(), slint::PlatformError> {
     let u = update.clone();
     ui.on_cycle_sort(move || {
         u(false, &|s| {
+            s.sort_desc = false;
             s.sort = match s.sort.as_str() {
                 "created" => "date",
-                "date" => "alpha",
+                "date" => "priority",
+                "priority" => "alpha",
                 _ => "created",
             }
             .into()
+        })
+    });
+    let u = update.clone();
+    ui.on_sort_by(move |key| {
+        u(false, &|s| {
+            s.sort_desc = s.sort == key.as_str() && !s.sort_desc;
+            s.sort = key.to_string();
+        })
+    });
+
+    let u = update.clone();
+    ui.on_set_query(move |q| {
+        u(true, &|s| {
+            s.typing_step(true);
+            match s.filter_index() {
+                Some(i) => s.data.filters[i].query = q.to_string(),
+                None => s.query = q.to_string(),
+            }
+        })
+    });
+    let u = update.clone();
+    ui.on_save_filter(move |name| {
+        u(true, &|s| {
+            let name = name.trim();
+            if name.is_empty() || s.query.trim().is_empty() {
+                return;
+            }
+            s.data.filters.push(SavedFilter { name: name.into(), query: std::mem::take(&mut s.query) });
+            s.view = format!("filter:{}", s.data.filters.len() - 1);
+        })
+    });
+    let (u, sn) = (update.clone(), snack.clone());
+    ui.on_delete_filter(move || {
+        u(true, &|s| {
+            if let Some(i) = s.filter_index() {
+                s.data.filters.remove(i);
+                s.view = "filters".into();
+            }
+        });
+        sn("snack.deleted");
+    });
+
+    let u = update.clone();
+    ui.on_toggle_folder(move |name| {
+        u(false, &|s| match s.closed_folders.iter().position(|f| *f == name.as_str()) {
+            Some(i) => {
+                s.closed_folders.remove(i);
+            }
+            None => s.closed_folders.push(name.to_string()),
+        })
+    });
+    let u = update.clone();
+    ui.on_set_folder(move |idx, name| {
+        u(true, &|s| {
+            if let Some(p) = s.data.projects.get_mut(idx as usize) {
+                p.folder = name.trim().to_string();
+            }
+        })
+    });
+    let u = update.clone();
+    ui.on_use_template(move |idx, name| {
+        u(true, &|s| {
+            s.data.use_template(idx as usize, &name);
+            s.view = format!("project:{}", s.data.projects.len() - 1);
+        })
+    });
+    let u = update.clone();
+    ui.on_set_auto(move |key, on| {
+        u(true, &|s| match key.as_str() {
+            "roll" => {
+                s.data.auto.roll_overdue = on;
+                if on {
+                    s.data.roll_overdue(today());
+                }
+            }
+            "children" => s.data.auto.finish_children = on,
+            _ => s.data.auto.finish_parent = on,
         })
     });
 
     let u = update.clone();
     ui.on_cal_shift(move |n| {
         u(false, &|s| {
-            s.cal_month = match n {
-                0 => today().with_day(1).unwrap(),
-                n if n > 0 => s.cal_month + Months::new(n as u32),
-                n => s.cal_month - Months::new(n.unsigned_abs()),
+            let week = Days::new(7 * n.unsigned_abs() as u64);
+            (s.cal_month, s.cal_day) = match n {
+                0 => (today().with_day(1).unwrap(), today()),
+                _ if s.cal_week => {
+                    let day = if n > 0 { s.cal_day + week } else { s.cal_day - week };
+                    (day.with_day(1).unwrap(), day)
+                }
+                n => {
+                    let m = if n > 0 { s.cal_month + Months::new(n as u32) } else { s.cal_month - Months::new(n.unsigned_abs()) };
+                    (m, m)
+                }
             }
         })
     });
+    let u = update.clone();
+    ui.on_set_cal_week(move |on| u(false, &|s| s.cal_week = on));
 
     let u = update.clone();
     ui.on_cal_pick(move |iso| u(false, &|s| s.view = format!("day:{iso}")));
@@ -851,21 +1337,23 @@ fn main() -> Result<(), slint::PlatformError> {
     let u = update.clone();
     ui.on_add_project(move |name| u(true, &|s| s.data.add_project(&name)));
 
-    let (u, st, l, weak) = (update.clone(), state.clone(), lang.clone(), ui.as_weak());
+    let (u, st, l, weak, sn) = (update.clone(), state.clone(), lang.clone(), ui.as_weak(), snack.clone());
     ui.on_project_action(move |action, idx| {
         let i = idx as usize;
-        if action == "rename" {
-            let name = st.borrow().data.projects.get(i).map(|p| p.name.clone()).unwrap_or_default();
+        if action == "rename" || action == "folder" {
+            let value = st.borrow().data.projects.get(i).map(|p| if action == "folder" { p.folder.clone() } else { p.name.clone() }).unwrap_or_default();
             if let Some(ui) = weak.upgrade() {
                 ui.set_rename_idx(idx);
-                ui.set_rename_name(name.into());
-                ui.set_modal("rename".into());
+                ui.set_rename_name(value.into());
+                ui.set_modal(action);
             }
             return;
         }
+        let model_suffix = views::text(&l, "project.template_suffix");
         let suffix = l.get("project.copy_suffix").cloned().unwrap_or_default();
         u(true, &|s| match action.as_str() {
             "duplicate" => s.data.duplicate_project(i, &suffix),
+            "template" => s.data.save_template(i, &model_suffix),
             "unrecent" => {
                 if let Some(p) = s.data.projects.get_mut(i) {
                     p.in_recents = false;
@@ -879,6 +1367,11 @@ fn main() -> Result<(), slint::PlatformError> {
             }
             _ => {}
         });
+        match action.as_str() {
+            "template" => sn("snack.template"),
+            "trash" => sn("snack.trashed"),
+            _ => {}
+        }
     });
 
     let u = update.clone();
@@ -887,14 +1380,15 @@ fn main() -> Result<(), slint::PlatformError> {
     let u = update.clone();
     ui.on_trash_restore(move |idx| u(true, &|s| s.data.set_trashed(idx as usize, false)));
 
-    let u = update.clone();
+    let (u, sn) = (update.clone(), snack.clone());
     ui.on_trash_delete(move |idx| {
         u(true, &|s| {
             s.data.delete_project(idx as usize);
             if s.view.starts_with("project:") {
                 s.view = "today".into();
             }
-        })
+        });
+        sn("snack.deleted");
     });
     {
         let c = config.borrow();
@@ -991,7 +1485,7 @@ fn main() -> Result<(), slint::PlatformError> {
     refresh_quota();
     let quota_timer = slint::Timer::default();
     let rq = refresh_quota.clone();
-    quota_timer.start(slint::TimerMode::Repeated, std::time::Duration::from_secs(300), move || rq());
+    quota_timer.start(slint::TimerMode::Repeated, Duration::from_secs(300), move || rq());
     let detected: Rc<RefCell<Vec<&str>>> = Rc::default();
     ui.set_quota(ModelRc::new(VecModel::from(quota_rows(&config.borrow(), &[]))));
 
@@ -1056,7 +1550,7 @@ fn main() -> Result<(), slint::PlatformError> {
         let grab_y = y as f64 * scale;
         window.set_maximized(false);
         let weak = ui.as_weak();
-        slint::Timer::single_shot(std::time::Duration::from_millis(60), move || {
+        slint::Timer::single_shot(Duration::from_millis(60), move || {
             let Some(ui) = weak.upgrade() else { return };
             let width = ui.window().size().width as f64;
             let (left, top) = (cursor.0 - ratio * width, cursor.1 - grab_y);
@@ -1152,7 +1646,7 @@ fn main() -> Result<(), slint::PlatformError> {
             ui.set_chat_busy(true);
             let (weak, l, sess) = (ui.as_weak(), l.clone(), sess.clone());
             std::thread::spawn(move || {
-                let result = chat::claude_code(&exe, &mcp_config, &system_file, session.as_deref(), &prompt, &weak, &cancel);
+                let result = chat::claude_code(&exe, &mcp_config, &system_file, session.as_deref(), &prompt, &append_to(&weak), &cancel);
                 if let Ok(Some(id)) = &result {
                     *sess.lock().unwrap() = Some(id.clone());
                 }
@@ -1168,18 +1662,7 @@ fn main() -> Result<(), slint::PlatformError> {
             });
             return;
         }
-        let backend = {
-            let c = cfg.borrow();
-            let key = |saved: &str, var: &str| Some(saved.to_string()).filter(|k| !k.is_empty()).or_else(|| env::var(var).ok());
-            if c.provider == "openrouter" {
-                key(&c.openrouter_key, "OPENROUTER_API_KEY").map(|key| chat::Backend::OpenRouter {
-                    key,
-                    model: if c.openrouter_model.is_empty() { chat::DEFAULT_OPENROUTER_MODEL.into() } else { c.openrouter_model.clone() },
-                })
-            } else {
-                key(&c.api_key, "ANTHROPIC_API_KEY").map(|key| chat::Backend::Anthropic { key })
-            }
-        };
+        let backend = api_backend(&cfg.borrow());
         let Some(backend) = backend else {
             return chat::fail(&ui, &l, "chat.no_key".into());
         };
@@ -1189,7 +1672,7 @@ fn main() -> Result<(), slint::PlatformError> {
         ui.set_chat_busy(true);
         let (weak, l) = (ui.as_weak(), l.clone());
         std::thread::spawn(move || {
-            let result = chat::stream(&backend, &system, history, &weak, &cancel);
+            let result = chat::stream(&backend, &system, history, &append_to(&weak), &cancel);
             let stopped = cancel.is_cancelled();
             let _ = weak.upgrade_in_event_loop(move |ui| {
                 if let Err(e) = result {
@@ -1211,13 +1694,281 @@ fn main() -> Result<(), slint::PlatformError> {
             }
         }
     });
+    let (cfg, st, l, weak) = (config.clone(), state.clone(), lang.clone(), ui.as_weak());
+    ui.on_ai_lines(move |text, break_down| {
+        let Some(ui) = weak.upgrade() else { return };
+        let s = st.borrow();
+        let task = s.detail.filter(|_| break_down).and_then(|id| s.data.task_index(id)).map(|i| &s.data.tasks[i]);
+        let prompt = match task {
+            Some(t) => {
+                let subs: Vec<&str> = s.data.children(t.id).into_iter().map(|c| s.data.tasks[c].title.as_str()).collect();
+                format!("<tarefa>{}</tarefa>\n<notas>{}</notas>\n<ja_existem>{}</ja_existem>", t.title, t.notes, subs.join("; "))
+            }
+            None if text.trim().is_empty() => return,
+            None => format!("<texto>\n{text}\n</texto>"),
+        };
+        let projects: Vec<&str> = s.data.projects.iter().filter(|p| p.active()).map(|p| p.name.as_str()).collect();
+        let system = format!(
+            "{}\n\n{}\n\nHoje / today: {}. Projetos / projects: {}",
+            views::text(&l, if break_down { "ai.break_system" } else { "ai.extract_system" }),
+            views::text(&l, "ai.format"),
+            now().format("%Y-%m-%d (%A)"),
+            projects.join(", "),
+        );
+        let (claude, backend) = (cfg.borrow().provider == "claude-code", api_backend(&cfg.borrow()));
+        ui.set_ai_error("".into());
+        ui.set_ai_busy(true);
+        let (weak, l) = (weak.clone(), l.clone());
+        std::thread::spawn(move || {
+            let result = ask_ai(claude, backend, &system, &prompt);
+            let _ = weak.upgrade_in_event_loop(move |ui| {
+                ui.set_ai_busy(false);
+                match result {
+                    Ok(lines) if !lines.trim().is_empty() => ui.set_ai_result(lines.into()),
+                    Ok(_) => ui.set_ai_error(views::text(&l, "ai.nothing").into()),
+                    Err(e) => ui.set_ai_error(l.get(&e).cloned().unwrap_or(e).into()),
+                }
+            });
+        });
+    });
+    let (u, sn) = (update.clone(), snack.clone());
+    ui.on_create_lines(move |lines, as_children| {
+        u(true, &|s| {
+            let parent = s.detail.filter(|_| as_children);
+            let project = current_project_index(s).map(|i| s.data.projects[i].name.clone()).unwrap_or_default();
+            views::create_lines(&mut s.data, &lines, &project, parent, now(), s.mdy);
+        });
+        sn("snack.created");
+    });
+
+    let capture = QuickWindow::new()?;
+    let l = lang.clone();
+    capture.global::<Lang>().on_t(move |key| l.get(key.as_str()).map(|s| s.into()).unwrap_or(key));
+    let (st, l) = (state.clone(), lang.clone());
+    capture.on_preview(move |text| {
+        let s = st.borrow();
+        views::preview(&s.parse(&text), &l, s.mdy).into()
+    });
+    let (u, weak) = (update.clone(), capture.as_weak());
+    capture.on_add(move |text| {
+        u(true, &|s| {
+            let q = s.parse(&text);
+            let mut t = Stored { project: q.project.clone().unwrap_or_default(), ..Default::default() };
+            q.apply(&mut t);
+            let project = t.project.clone();
+            s.data.push_task(t);
+            s.data.touch(&project);
+        });
+        if let Some(w) = weak.upgrade() {
+            let _ = w.hide();
+        }
+    });
+    let weak = capture.as_weak();
+    capture.on_dismiss(move || {
+        if let Some(w) = weak.upgrade() {
+            let _ = w.hide();
+        }
+    });
+    let (main_ui, weak) = (ui.as_weak(), capture.as_weak());
+    capture.on_open(move || {
+        let (Some(ui), Some(w)) = (main_ui.upgrade(), weak.upgrade()) else { return };
+        if w.window().is_visible() {
+            let _ = w.hide();
+            return;
+        }
+        w.set_dark(ui.get_dark());
+        w.set_accent(ui.get_accent());
+        w.set_ui_scale(ui.get_ui_scale());
+        w.set_text("".into());
+        show_capture(&w);
+        w.invoke_start();
+    });
+    let weak = capture.as_weak();
+    global_hotkey::GlobalHotKeyEvent::set_event_handler(Some(move |e: global_hotkey::GlobalHotKeyEvent| {
+        if e.state() == global_hotkey::HotKeyState::Pressed {
+            let _ = weak.upgrade_in_event_loop(|w| w.invoke_open());
+        }
+    }));
+    let hotkeys = global_hotkey::GlobalHotKeyManager::new().ok();
+    let registered: RefCell<Option<global_hotkey::hotkey::HotKey>> = RefCell::default();
+    let bind_hotkey = {
+        let (weak, l) = (ui.as_weak(), lang.clone());
+        move |keys: &str| {
+            let old = registered.take();
+            if let (Some(m), Some(old)) = (&hotkeys, old) {
+                let _ = m.unregister(old);
+            }
+            let error = if keys == "off" {
+                String::new()
+            } else {
+                match (&hotkeys, keys.parse::<global_hotkey::hotkey::HotKey>()) {
+                    (Some(m), Ok(k)) if m.register(k).is_ok() => {
+                        registered.replace(Some(k));
+                        String::new()
+                    }
+                    (_, Err(_)) => views::text(&l, "settings.hotkey_invalid"),
+                    _ => views::text(&l, "settings.hotkey_busy"),
+                }
+            };
+            if let Some(ui) = weak.upgrade() {
+                ui.set_hotkey(if keys == "off" { "" } else { keys }.into());
+                ui.set_hotkey_error(error.into());
+            }
+        }
+    };
+    bind_hotkey(config.borrow().hotkey());
+    let sc = save_config.clone();
+    ui.on_set_hotkey(move |keys| {
+        let keys = if keys.trim().is_empty() { "off" } else { keys.trim() };
+        sc(&|c| c.hotkey = keys.to_string());
+        bind_hotkey(keys);
+    });
+
+    ui.set_tasks_folder(config.borrow().tasks_folder.as_str().into());
+    let (sc, st, u, l, weak) = (save_config.clone(), state.clone(), update.clone(), lang.clone(), ui.as_weak());
+    ui.on_set_tasks_folder(move |folder| {
+        let Some(ui) = weak.upgrade() else { return };
+        let folder = folder.trim().trim_matches('"').to_string();
+        if !folder.is_empty() && !Path::new(&folder).is_dir() {
+            ui.set_folder_status(views::text(&l, "settings.folder_missing").into());
+            return;
+        }
+        sc(&|c| c.tasks_folder = folder.clone());
+        {
+            let mut s = st.borrow_mut();
+            let path = if folder.is_empty() { data_dir() } else { PathBuf::from(&folder) }.join("tasks.json");
+            // Já tem tarefas lá (outro computador): usa as de lá. Senão, leva as daqui.
+            let found = path.is_file();
+            s.store = Store::new(path);
+            if found {
+                s.data = s.store.load();
+                s.undo.clear();
+                s.redo.clear();
+            } else {
+                s.save();
+            }
+            ui.set_folder_status(views::text(&l, if found { "settings.folder_loaded" } else { "settings.folder_moved" }).into());
+        }
+        ui.set_tasks_folder(folder.as_str().into());
+        u(false, &|_| {});
+    });
+
+    let (st, l, weak) = (state.clone(), lang.clone(), ui.as_weak());
+    ui.on_ics_export(move || {
+        let Some(ui) = weak.upgrade() else { return };
+        let path = data_dir().join("to-dolis.ics");
+        match fs::write(&path, ics::export(&st.borrow().data)) {
+            Ok(()) => {
+                ui.set_ics_status(views::text(&l, "settings.ics_exported").replace("{path}", &path.display().to_string()).into());
+                open_folder(&data_dir());
+            }
+            Err(e) => ui.set_ics_status(e.to_string().into()),
+        }
+    });
+    let (u, l, weak) = (update.clone(), lang.clone(), ui.as_weak());
+    ui.on_ics_import(move |path| {
+        let Some(ui) = weak.upgrade() else { return };
+        let path = PathBuf::from(path.trim().trim_matches('"'));
+        match fs::read(&path) {
+            Ok(raw) => {
+                let project = path.file_stem().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                let found = ics::import(&String::from_utf8_lossy(&raw), &project, today());
+                let count = Cell::new(0);
+                u(true, &|s| {
+                    // Reimportar o mesmo arquivo só acrescenta o que ainda não existe.
+                    for t in &found {
+                        if !s.data.tasks.iter().any(|x| x.project == project && x.title == t.title && (x.due == t.due || !t.repeat.is_empty())) {
+                            s.data.add_project(&project);
+                            s.data.push_task(t.clone());
+                            count.set(count.get() + 1);
+                        }
+                    }
+                });
+                ui.set_ics_status(views::text(&l, "settings.ics_imported").replace("{n}", &count.get().to_string()).into());
+            }
+            Err(e) => ui.set_ics_status(e.to_string().into()),
+        }
+    });
+
+    notify::setup(&data_dir());
+    let tick = {
+        let (st, u, l, weak, main_ui) = (state.clone(), update.clone(), lang.clone(), ui.as_weak(), ui.as_weak());
+        let last_day = Cell::new(None);
+        let last_minute = Cell::new(String::new());
+        move || {
+            let now = now();
+            let mut redraw = false;
+            let mut alerts = Vec::new();
+            {
+                let mut s = st.borrow_mut();
+                if let Some(data) = s.store.changed() {
+                    let old = std::mem::replace(&mut s.data, data);
+                    s.undo.push(old);
+                    redraw = true;
+                }
+                let mut dirty = false;
+                if last_day.replace(Some(now.date())) != Some(now.date()) {
+                    redraw = true;
+                    dirty |= s.data.auto.roll_overdue && s.data.roll_overdue(now.date());
+                }
+                for i in 0..s.data.tasks.len() {
+                    let t = &s.data.tasks[i];
+                    let Some(key) = t.pending_reminder(now).filter(|_| !s.data.is_hidden(t)) else { continue };
+                    alerts.push((t.id, t.title.clone(), due_label(t, now.date(), &l)));
+                    s.data.tasks[i].reminded = key;
+                    dirty = true;
+                }
+                if dirty {
+                    s.save();
+                }
+                redraw |= dirty;
+            }
+            // De minuto em minuto as tarefas com hora podem passar a atrasadas.
+            let minute = now.format("%H:%M").to_string();
+            redraw |= last_minute.replace(minute.clone()) != minute;
+            // Muitos de uma vez (app ficou fechado): um aviso só.
+            if alerts.len() > 3 {
+                alerts = vec![(0, views::text(&l, "remind.many").replace("{n}", &alerts.len().to_string()), String::new())];
+            }
+            for (id, title, when) in alerts {
+                let weak = weak.clone();
+                let open = move || {
+                    let _ = weak.upgrade_in_event_loop(move |ui| {
+                        show_window(&ui);
+                        if id > 0 {
+                            ui.invoke_map_open(id as i32);
+                        }
+                    });
+                };
+                if let Err(e) = notify::show(&title, &when, open) {
+                    eprintln!("notificação: {e}");
+                    if let Some(ui) = main_ui.upgrade() {
+                        ui.set_snack(format!("{title}  {when}").into());
+                    }
+                }
+            }
+            if redraw {
+                u(false, &|_| {});
+            }
+        }
+    };
+    tick();
+    let tick_timer = slint::Timer::default();
+    tick_timer.start(slint::TimerMode::Repeated, Duration::from_secs(5), tick);
+
     let (st, u) = (state.clone(), update.clone());
     MCP_HANDLER.with(|h| {
         *h.borrow_mut() = Some(Box::new(move |msg: &serde_json::Value| {
-            let (resp, changed) = mcp::handle(msg, &mut st.borrow_mut().data);
-            if changed {
-                u(true, &|_| {});
-            }
+            let resp = {
+                let mut s = st.borrow_mut();
+                let before = s.data.clone();
+                let (resp, changed) = mcp::handle(msg, &mut s.data);
+                if changed {
+                    s.commit(before);
+                }
+                resp
+            };
+            u(false, &|_| {});
             resp
         }))
     });
@@ -1238,7 +1989,7 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.window().set_maximized(true);
     ui.show()?;
     slint::run_event_loop()?;
-    drop(tray);
+    drop((tray, tick_timer, capture));
     Ok(())
 }
 
@@ -1312,6 +2063,7 @@ mod tests {
 
     #[test]
     fn meta_line() {
+        let lang: HashMap<String, String> = serde_json::from_str(LANGS[0].1).unwrap();
         let mut t = task("x", "Casa", None);
         t.id = 99;
         t.notes = "algo".into();
@@ -1320,8 +2072,137 @@ mod tests {
         data.add_child(99, "b").unwrap();
         let ai = data.task_index(a).unwrap();
         data.tasks[ai].done = true;
-        assert_eq!(task_meta(&data, &data.tasks[0], true), "# Casa   ☐ 1/2   ≡");
-        assert_eq!(task_meta(&data, &data.tasks[0], false), "☐ 1/2   ≡");
+        assert_eq!(task_meta(&data, &data.tasks[0], true, today(), &lang), "# Casa   □ 1/2   ≡");
+        assert_eq!(task_meta(&data, &data.tasks[0], false, today(), &lang), "□ 1/2   ≡");
+    }
+
+    #[test]
+    fn undo_and_redo() {
+        let dir = env::temp_dir().join(format!("to-dolis-undo-{}", std::process::id()));
+        let mut s = State::new(Store::new(dir.join("tasks.json")), false);
+        let edit = |s: &mut State, title: &str, typing: bool| {
+            let before = s.data.clone();
+            s.typing_step(typing);
+            s.data.tasks[0].title = title.into();
+            assert!(s.commit(before));
+        };
+        let before = s.data.clone();
+        s.data.push_task(task("a", "", None));
+        s.commit(before);
+        // Letras seguidas são um passo só.
+        for t in ["ab", "abc", "abcd"] {
+            edit(&mut s, t, true);
+        }
+        edit(&mut s, "outro", false);
+        s.step(true);
+        assert_eq!(s.data.tasks[0].title, "abcd");
+        s.step(true);
+        assert_eq!(s.data.tasks[0].title, "a");
+        s.step(false);
+        assert_eq!(s.data.tasks[0].title, "abcd");
+        let same = s.data.clone();
+        assert!(!s.commit(same));
+        let saved = data::load(&dir.join("tasks.json"));
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(saved.tasks[0].title, "abcd");
+    }
+
+    /// Desenha as telas em arquivos, sem abrir janela:
+    /// `TODOLIS_SHOTS=pasta cargo test screens -- --ignored`
+    #[test]
+    #[ignore]
+    fn screens() {
+        use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
+        struct Headless(Rc<MinimalSoftwareWindow>);
+        impl slint::platform::Platform for Headless {
+            fn create_window_adapter(&self) -> Result<Rc<dyn slint::platform::WindowAdapter>, slint::PlatformError> {
+                Ok(self.0.clone())
+            }
+        }
+        let out = PathBuf::from(env::var("TODOLIS_SHOTS").expect("defina TODOLIS_SHOTS"));
+        fs::create_dir_all(&out).unwrap();
+        let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+        slint::platform::set_platform(Box::new(Headless(window.clone()))).unwrap();
+        let ui = AppWindow::new().unwrap();
+        let lang: HashMap<String, String> = serde_json::from_str(LANGS[0].1).unwrap();
+        let l = lang.clone();
+        ui.global::<Lang>().on_t(move |k| l.get(k.as_str()).map(|s| s.into()).unwrap_or(k));
+        init_models(&ui);
+        ui.set_cal_weekdays(ModelRc::new(VecModel::from(lang["date.weekdays"].split(' ').map(SharedString::from).collect::<Vec<_>>())));
+
+        let mut s = State::new(Store::new(out.join("nada.json")), false);
+        for (p, folder) in [("Casa", "Pessoal"), ("Viagem", "Pessoal"), ("Site novo", "Trabalho"), ("Leituras", "")] {
+            s.data.add_project(p);
+            s.data.projects.last_mut().unwrap().folder = folder.into();
+        }
+        let at = today().and_hms_opt(0, 1, 0).unwrap();
+        let lines = "Revisar proposta hoje 9h por 1h30 #site novo !alta @cliente
+Publicar página de preços hoje 14h por 1h até sexta #site novo !media
+  escrever textos
+  revisar no celular
+Escolher ícones #site novo !baixa
+Pagar luz hoje #casa !alta @contas
+Regar plantas a cada 3 dias #casa
+Treinar todo dia útil 7h por 45min @saude
+Ligar para a Ana hoje 14h30 por 30min @cliente
+Reservar hotel amanhã 10h por 1h #viagem
+Comprar mala até sexta #viagem";
+        views::create_lines(&mut s.data, lines, "", None, at, false);
+        for (n, title) in ["Lavar o carro", "Enviar contrato", "Ler capítulo 3", "Backup", "Comprar café"].iter().enumerate() {
+            for d in 0..=(n as u64) {
+                let id = s.data.push_task(Stored { title: title.to_string(), project: "Leituras".into(), ..Default::default() });
+                s.data.set_done_at(id, true, at - Days::new(d));
+            }
+        }
+        let doing = s.data.tasks.iter().position(|t| t.title == "Publicar página de preços").unwrap();
+        s.data.tasks[doing].doing = true;
+        s.data.filters.push(SavedFilter { name: "Urgente".into(), query: "!alta hoje".into() });
+
+        let shot = |name: &str| {
+            let (w, h) = (1500u32, if name == "config" { 2300 } else { 900u32 });
+            window.set_size(slint::PhysicalSize::new(w, h));
+            for _ in 0..12 {
+                slint::platform::update_timers_and_animations();
+                std::thread::sleep(Duration::from_millis(30));
+            }
+            window.request_redraw();
+            let mut buf = vec![slint::Rgb8Pixel::default(); (w * h) as usize];
+            window.draw_if_needed(|r| {
+                r.render(&mut buf, w as usize);
+            });
+            let mut ppm = format!("P6\n{w} {h}\n255\n").into_bytes();
+            ppm.extend(buf.iter().flat_map(|p| [p.r, p.g, p.b]));
+            fs::write(out.join(format!("{name}.ppm")), ppm).unwrap();
+        };
+        ui.show().unwrap();
+        let project = "project:2";
+        for (name, view, mode, modal) in [
+            ("hoje", "today", "", ""),
+            ("tabela", "today", "table", ""),
+            ("quadro", project, "board", ""),
+            ("lista", project, "", ""),
+            ("mapa", project, "map", ""),
+            ("semana", "calendar", "", ""),
+            ("relatorios", "reports", "", ""),
+            ("filtro", "filter:0", "", ""),
+            ("filtros", "filters", "", ""),
+            ("config", "settings", "", ""),
+            ("detalhe", "today", "", "detail"),
+
+            ("nova", "today", "", "new"),
+            ("texto", "today", "", "lines"),
+        ] {
+            s.view = view.into();
+            s.table = mode == "table";
+            s.cal_week = true;
+            s.data.projects[2].map = mode == "map";
+            s.data.projects[2].mode = if mode == "board" { mode.into() } else { String::new() };
+            s.detail = Some(s.data.tasks[doing].id);
+            refresh(&ui, &s, &lang);
+            ui.set_modal(modal.into());
+            ui.set_snack(if name == "hoje" { "Excluído.".into() } else { "".into() });
+            shot(name);
+        }
     }
 
     #[test]

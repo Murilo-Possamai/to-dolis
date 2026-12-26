@@ -2,7 +2,7 @@
 use crate::quick;
 use chrono::{Local, NaiveDate, NaiveDateTime, NaiveTime, TimeDelta};
 use serde::{Deserialize, Serialize};
-use std::{env, fs, path::Path, path::PathBuf};
+use std::{cmp::Ordering, env, fs, path::Path, path::PathBuf, time::SystemTime};
 const RECENTS: usize = 4;
 
 #[derive(Serialize, Deserialize, Clone, Default, Debug, PartialEq)]
@@ -220,14 +220,54 @@ pub fn data_dir() -> PathBuf {
     dir
 }
 
-pub fn tasks_path() -> PathBuf {
-    data_dir().join("tasks.json")
-}
-pub fn write_json(path: &Path, value: &impl Serialize) {
+pub fn write_json(path: &Path, value: &impl Serialize) -> bool {
     let _ = fs::create_dir_all(path.parent().unwrap());
     let tmp = path.with_extension("json.tmp");
-    if fs::write(&tmp, serde_json::to_string_pretty(value).unwrap()).is_ok() {
-        let _ = fs::rename(tmp, path);
+    fs::write(&tmp, serde_json::to_string_pretty(value).unwrap()).is_ok() && fs::rename(tmp, path).is_ok()
+}
+
+/// Arquivo de tarefas, que pode estar numa pasta sincronizada e mudar por fora.
+pub struct Store {
+    pub path: PathBuf,
+    seen: Option<SystemTime>,
+}
+
+impl Store {
+    pub fn new(path: PathBuf) -> Store {
+        Store { path, seen: None }
+    }
+
+    fn stamp(&self) -> Option<SystemTime> {
+        fs::metadata(&self.path).and_then(|m| m.modified()).ok()
+    }
+
+    pub fn load(&mut self) -> Data {
+        self.seen = self.stamp();
+        load(&self.path)
+    }
+
+    pub fn save(&mut self, data: &Data) -> bool {
+        // Outro computador gravou desde a última leitura: a versão dele fica guardada ao lado.
+        if self.stamp().is_some_and(|s| Some(s) != self.seen) {
+            let _ = fs::copy(&self.path, self.path.with_extension(format!("conflito-{}.json", now())));
+        }
+        let ok = write_json(&self.path, data);
+        self.seen = self.stamp();
+        ok
+    }
+
+    /// Conteúdo novo, se o arquivo mudou por fora e está legível.
+    pub fn changed(&mut self) -> Option<Data> {
+        let stamp = self.stamp()?;
+        if Some(stamp) == self.seen {
+            return None;
+        }
+        // Ilegível = sincronização no meio da escrita: tenta de novo na próxima.
+        let mut data = parse(&fs::read_to_string(&self.path).ok()?)?;
+        data.ensure_ids();
+        data.migrate_subtasks();
+        self.seen = Some(stamp);
+        Some(data)
     }
 }
 
@@ -427,20 +467,34 @@ impl Data {
         true
     }
     pub fn tree_order(&self, roots: &[usize], skip_collapsed: bool) -> Vec<(usize, usize)> {
+        self.tree_order_by(roots, skip_collapsed, &|_, _| Ordering::Equal)
+    }
+
+    /// Árvore em ordem de exibição, com as irmãs ordenadas por `cmp`.
+    pub fn tree_order_by(&self, roots: &[usize], skip_collapsed: bool, cmp: &dyn Fn(&Stored, &Stored) -> Ordering) -> Vec<(usize, usize)> {
         let mut out = Vec::new();
-        fn walk(d: &Data, i: usize, depth: usize, skip: bool, out: &mut Vec<(usize, usize)>) {
-            out.push((i, depth));
-            if skip && d.tasks[i].collapsed || depth > d.tasks.len() {
-                return;
-            }
-            for c in d.children(d.tasks[i].id) {
-                walk(d, c, depth + 1, skip, out);
+        fn walk(d: &Data, mut level: Vec<usize>, depth: usize, skip: bool, cmp: &dyn Fn(&Stored, &Stored) -> Ordering, out: &mut Vec<(usize, usize)>) {
+            level.sort_by(|a, b| cmp(&d.tasks[*a], &d.tasks[*b]));
+            for i in level {
+                out.push((i, depth));
+                if !(skip && d.tasks[i].collapsed || depth > d.tasks.len()) {
+                    walk(d, d.children(d.tasks[i].id), depth + 1, skip, cmp, out);
+                }
             }
         }
-        for &r in roots {
-            walk(self, r, 0, skip_collapsed, &mut out);
-        }
+        walk(self, roots.to_vec(), 0, skip_collapsed, cmp, &mut out);
         out
+    }
+
+    /// Leva a tarefa (com as filhas) para outro projeto, no primeiro nível.
+    pub fn move_to_project(&mut self, i: usize, name: &str) {
+        let tree = self.subtree(self.tasks[i].id);
+        self.tasks[i].parent = None;
+        self.tasks[i].offset = None;
+        for t in self.tasks.iter_mut().filter(|t| tree.contains(&t.id)) {
+            t.project = name.into();
+        }
+        self.touch(name);
     }
 
     pub fn project_index(&self, name: &str) -> Option<usize> {
@@ -716,6 +770,29 @@ mod tests {
         let kept = fs::read_dir(&dir).unwrap().flatten().any(|e| e.file_name().to_string_lossy().contains("ilegivel"));
         let _ = fs::remove_dir_all(&dir);
         assert!(kept);
+    }
+
+    #[test]
+    fn store_notices_outside_changes_and_keeps_conflicts() {
+        let dir = env::temp_dir().join(format!("to-dolis-store-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let mut store = Store::new(dir.join("tasks.json"));
+        let mut d = store.load();
+        d.push_task(task("a", ""));
+        assert!(store.save(&d) && store.changed().is_none());
+        let outside = |title: &str, age: u64| {
+            fs::write(dir.join("tasks.json"), format!(r#"{{"tasks":[{{"id":1,"title":"{title}","done":false}}]}}"#)).unwrap();
+            let f = fs::File::options().write(true).open(dir.join("tasks.json")).unwrap();
+            f.set_modified(SystemTime::now() - std::time::Duration::from_secs(age)).unwrap();
+        };
+        outside("de fora", 50);
+        assert_eq!(store.changed().unwrap().tasks[0].title, "de fora");
+        assert!(store.changed().is_none());
+        outside("outra", 90);
+        assert!(store.save(&d));
+        let conflicts = fs::read_dir(&dir).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().contains("conflito")).count();
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(conflicts, 1);
     }
 
     #[test]

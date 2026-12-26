@@ -15,6 +15,50 @@ export struct Task {
     depth: int,
     has-children: bool,
     collapsed: bool,
+    project: string,
+    deadline: string,
+    duration: string,
+}
+export struct DetailField {
+    key: string,
+    value: string,
+}
+export struct SideRow {
+    header: bool,
+    name: string,
+    idx: int,
+    inside: bool,
+    closed: bool,
+}
+export struct CalBlock {
+    id: int,
+    title: string,
+    time: string,
+    done: bool,
+    priority: int,
+    col: int,
+    start: int,
+    len: int,
+    lane: int,
+    lanes: int,
+}
+export struct ReportBar {
+    label: string,
+    count: int,
+    today: bool,
+}
+export struct DoneItem {
+    title: string,
+    meta: string,
+}
+export struct ReportData {
+    today: int,
+    week: int,
+    streak: int,
+    overdue: int,
+    max: int,
+    bars: [ReportBar],
+    recent: [DoneItem],
 }
 export struct MapNode {
     id: int,
@@ -80,6 +124,7 @@ export struct CalTask {
 }
 export struct CalDay {
     day: int,
+    weekday: int,
     iso: string,
     in-month: bool,
     today: bool,
@@ -178,6 +223,8 @@ component Field inherits Rectangle {
     in property <string> placeholder;
     in property <InputType> input-type;
     in-out property <string> text <=> ti.text;
+    in property <bool> invalid;
+    out property <bool> focused: ti.has-focus;
     callback accepted(string);
     callback edited(string);
     forward-focus: ti;
@@ -185,7 +232,7 @@ component Field inherits Rectangle {
     border-radius: self.height / 2;
     background: Theme.surface;
     border-width: Theme.scaled(1px, Theme.ui-scale);
-    border-color: ti.has-focus ? Theme.focus : Theme.line;
+    border-color: root.invalid ? Theme.red : ti.has-focus ? Theme.focus : Theme.line;
     animate border-color { duration: 120ms; }
     TouchArea { clicked => { ti.focus(); } }
     if ti.text == "": Text {
@@ -258,14 +305,19 @@ component NavItem inherits Rectangle {
 component Sidebar inherits Rectangle {
     in property <bool> collapsed;
     in property <string> view;
-    in property <[ProjectItem]> projects;
+    in property <[SideRow]> projects;
     in property <[ProjectItem]> recents;
+    in property <[ProjectItem]> templates;
+    in property <[string]> filters;
+    callback toggle-folder(string);
+    callback use-template(int, string);
     callback new-task();
     callback open-search();
     callback select(string);
     callback add-project(string);
     callback project-menu(int, bool, length, length);
     property <bool> adding;
+    property <string> new-name;
 
     width: collapsed ? Theme.scaled(64px, Theme.ui-scale) : Theme.scaled(260px, Theme.ui-scale);
     animate width { duration: 200ms; easing: ease-in-out; }
@@ -345,12 +397,33 @@ component Sidebar inherits Rectangle {
             selected: root.view == "filters";
             clicked => { root.select("filters"); }
         }
+        NavItem {
+            icon: @image-url("icons/reports.svg");
+            label: Lang.t("nav.reports");
+            collapsed: root.collapsed;
+            selected: root.view == "reports";
+            clicked => { root.select("reports"); }
+        }
         sv := ScrollView {
             vertical-stretch: 1;
             VerticalLayout {
                 width: sv.visible-width;
                 spacing: Theme.scaled(4px, Theme.ui-scale);
                 alignment: start;
+
+                if root.filters.length > 0 && !root.collapsed: HorizontalLayout {
+                    padding-left: Theme.scaled(14px, Theme.ui-scale);
+                    padding-top: Theme.scaled(18px, Theme.ui-scale);
+                    padding-bottom: Theme.scaled(4px, Theme.ui-scale);
+                    Label { text: Lang.t("nav.saved_filters"); }
+                }
+                for name[i] in root.filters: NavItem {
+                    icon: @image-url("icons/filters.svg");
+                    label: name;
+                    collapsed: root.collapsed;
+                    selected: root.view == "filter:\{i}";
+                    clicked => { root.select("filter:\{i}"); }
+                }
 
                 if root.recents.length > 0 && !root.collapsed: HorizontalLayout {
                     padding-left: Theme.scaled(14px, Theme.ui-scale);
@@ -384,19 +457,64 @@ component Sidebar inherits Rectangle {
                     height: Theme.scaled(36px, Theme.ui-scale);
                     placeholder: Lang.t("project.placeholder");
                     init => { self.focus(); }
+                    edited(text) => { root.new-name = text; }
                     accepted(text) => {
                         if (text != "") { root.add-project(text); }
                         root.adding = false;
+                        root.new-name = "";
+                    }
+                }
+                if root.adding && !root.collapsed && root.templates.length > 0: HorizontalLayout {
+                    padding-left: Theme.scaled(14px, Theme.ui-scale);
+                    padding-top: Theme.scaled(6px, Theme.ui-scale);
+                    Label { text: Lang.t("project.from_template"); }
+                }
+                for t in root.templates: VerticalLayout {
+                    if root.adding && !root.collapsed: NavItem {
+                        icon: @image-url("icons/plus.svg");
+                        label: t.name;
+                        clicked => {
+                            root.use-template(t.idx, root.new-name != "" ? root.new-name : t.name);
+                            root.adding = false;
+                            root.new-name = "";
+                        }
+                        context(x, y) => { root.project-menu(t.idx, false, x, y); }
                     }
                 }
 
-                for p in root.projects: NavItem {
-                    icon: @image-url("icons/hash.svg");
-                    label: p.name;
-                    collapsed: root.collapsed;
-                    selected: root.view == "project:\{p.idx}";
-                    clicked => { root.select("project:\{p.idx}"); }
-                    context(x, y) => { root.project-menu(p.idx, false, x, y); }
+                for p in root.projects: HorizontalLayout {
+                    padding-left: p.inside && !root.collapsed ? Theme.scaled(14px, Theme.ui-scale) : 0px;
+                    if p.header && !root.collapsed: Rectangle {
+                        height: Theme.scaled(34px, Theme.ui-scale);
+                        border-radius: Theme.scaled(17px, Theme.ui-scale);
+                        background: folder-ta.has-hover ? Theme.hover : transparent;
+                        folder-ta := TouchArea { clicked => { root.toggle-folder(p.name); } }
+                        HorizontalLayout {
+                            padding-left: Theme.scaled(14px, Theme.ui-scale);
+                            spacing: Theme.scaled(10px, Theme.ui-scale);
+                            Text {
+                                text: p.closed ? "▸" : "▾";
+                                color: Theme.muted;
+                                vertical-alignment: center;
+                            }
+                            Text {
+                                text: p.name;
+                                color: Theme.text-2;
+                                font-weight: 700;
+                                vertical-alignment: center;
+                                horizontal-stretch: 1;
+                                overflow: elide;
+                            }
+                        }
+                    }
+                    if !p.header: NavItem {
+                        icon: @image-url("icons/hash.svg");
+                        label: p.name;
+                        collapsed: root.collapsed;
+                        selected: root.view == "project:\{p.idx}";
+                        clicked => { root.select("project:\{p.idx}"); }
+                        context(x, y) => { root.project-menu(p.idx, false, x, y); }
+                    }
                 }
             }
         }
@@ -661,7 +779,126 @@ component Chip inherits Rectangle {
     }
 }
 
+component ModeChips inherits HorizontalLayout {
+    in property <string> mode;
+    in property <bool> project;
+    callback pick(string);
+    spacing: Theme.scaled(6px, Theme.ui-scale);
+    Chip { y: (parent.height - self.height) / 2; text: Lang.t("view.list"); active: root.mode == "list"; clicked => { root.pick("list"); } }
+    Chip { y: (parent.height - self.height) / 2; text: Lang.t("view.table"); active: root.mode == "table"; clicked => { root.pick("table"); } }
+    if root.project: Chip { y: (parent.height - self.height) / 2; text: Lang.t("view.board"); active: root.mode == "board"; clicked => { root.pick("board"); } }
+    if root.project: Chip { y: (parent.height - self.height) / 2; text: Lang.t("view.map"); active: root.mode == "map"; clicked => { root.pick("map"); } }
+}
+
+component WeekGrid inherits Rectangle {
+    in property <[CalDay]> days;
+    in property <[CalBlock]> blocks;
+    in property <[string]> weekdays;
+    callback pick(string);
+    callback open(int);
+    property <length> gutter: Theme.scaled(52px, Theme.ui-scale);
+    property <length> hour: Theme.scaled(48px, Theme.ui-scale);
+    property <length> cw: (self.width - root.gutter - Theme.scaled(14px, Theme.ui-scale)) / 7;
+
+    VerticalLayout {
+        spacing: Theme.scaled(8px, Theme.ui-scale);
+        HorizontalLayout {
+            padding-left: root.gutter;
+            alignment: start;
+            for d in root.days: Rectangle {
+                width: root.cw;
+                height: Theme.scaled(96px, Theme.ui-scale);
+                border-radius: Theme.scaled(12px, Theme.ui-scale);
+                background: head-ta.has-hover ? Theme.surface : transparent;
+                clip: true;
+                head-ta := TouchArea { clicked => { root.pick(d.iso); } }
+                VerticalLayout {
+                    padding: Theme.scaled(6px, Theme.ui-scale);
+                    spacing: Theme.scaled(2px, Theme.ui-scale);
+                    alignment: start;
+                    HorizontalLayout {
+                        spacing: Theme.scaled(6px, Theme.ui-scale);
+                        Label { text: root.weekdays[d.weekday]; }
+                        Text {
+                            text: d.day;
+                            color: d.today ? Theme.accent : Theme.text;
+                            font-family: Theme.dot-font;
+                            font-size: Theme.scaled(18px, Theme.ui-scale);
+                            font-weight: 900;
+                            horizontal-stretch: 1;
+                        }
+                    }
+                    for t in d.tasks: Text {
+                        text: "• " + t.title;
+                        color: t.done ? Theme.muted : Theme.text-2;
+                        font-size: Theme.scaled(11px, Theme.ui-scale);
+                        overflow: elide;
+                    }
+                    if d.more > 0: Text { text: "+\{d.more}"; color: Theme.muted; font-size: Theme.scaled(11px, Theme.ui-scale); }
+                }
+            }
+        }
+        sv := ScrollView {
+            vertical-stretch: 1;
+            content-height: root.hour * 24;
+            content-width: self.visible-width;
+            // Abre perto do começo do dia, não à meia-noite.
+            init => { self.content-y = -root.hour * 7; }
+            for h in 24: Rectangle {
+                y: h * root.hour;
+                height: root.hour;
+                width: sv.visible-width;
+                Text {
+                    x: 0;
+                    y: 0;
+                    text: h < 10 ? "0\{h}:00" : "\{h}:00";
+                    color: Theme.muted;
+                    font-size: Theme.scaled(11px, Theme.ui-scale);
+                }
+                Rectangle {
+                    x: root.gutter;
+                    y: Theme.scaled(7px, Theme.ui-scale);
+                    width: parent.width - root.gutter;
+                    height: 1px;
+                    background: Theme.line;
+                }
+            }
+            for b in root.blocks: Rectangle {
+                property <length> lane-w: (root.cw - Theme.scaled(4px, Theme.ui-scale)) / b.lanes;
+                x: root.gutter + b.col * root.cw + b.lane * self.lane-w + Theme.scaled(2px, Theme.ui-scale);
+                y: b.start * root.hour / 60 + Theme.scaled(7px, Theme.ui-scale);
+                width: self.lane-w - Theme.scaled(2px, Theme.ui-scale);
+                height: max(Theme.scaled(20px, Theme.ui-scale), b.len * root.hour / 60 - Theme.scaled(2px, Theme.ui-scale));
+                border-radius: Theme.scaled(8px, Theme.ui-scale);
+                background: block-ta.has-hover ? Theme.surface-hi : Theme.surface;
+                border-width: 1px;
+                border-color: Theme.line;
+                clip: true;
+                Rectangle {
+                    x: 0;
+                    width: Theme.scaled(3px, Theme.ui-scale);
+                    background: b.done ? Theme.faint : b.priority > 0 ? Theme.priority(b.priority) : Theme.accent;
+                }
+                Text {
+                    x: Theme.scaled(9px, Theme.ui-scale);
+                    y: Theme.scaled(3px, Theme.ui-scale);
+                    width: parent.width - Theme.scaled(12px, Theme.ui-scale);
+                    text: b.time + " " + b.title;
+                    color: b.done ? Theme.muted : Theme.text;
+                    font-size: Theme.scaled(11px, Theme.ui-scale);
+                    overflow: elide;
+                }
+                block-ta := TouchArea { clicked => { root.open(b.id); } }
+            }
+        }
+    }
+}
+
 component CalendarPage inherits Rectangle {
+    in property <bool> week;
+    in property <[CalBlock]> blocks;
+    callback set-week(bool);
+    callback open(int);
     in property <string> title;
     in property <[CalDay]> days;
     in property <[string]> weekdays;
@@ -685,18 +922,29 @@ component CalendarPage inherits Rectangle {
                 vertical-alignment: center;
                 horizontal-stretch: 1;
             }
+            Chip { y: (parent.height - self.height) / 2; text: Lang.t("cal.month"); active: !root.week; clicked => { root.set-week(false); } }
+            Chip { y: (parent.height - self.height) / 2; text: Lang.t("cal.week"); active: root.week; clicked => { root.set-week(true); } }
+            Rectangle { width: Theme.scaled(8px, Theme.ui-scale); }
             Chip { y: (parent.height - self.height) / 2; text: "‹"; clicked => { root.shift(-1); } }
             Chip { y: (parent.height - self.height) / 2; text: Lang.t("date.go_today"); clicked => { root.shift(0); } }
             Chip { y: (parent.height - self.height) / 2; text: "›"; clicked => { root.shift(1); } }
         }
 
-        HorizontalLayout {
+        if root.week: WeekGrid {
+            vertical-stretch: 1;
+            days: root.days;
+            blocks: root.blocks;
+            weekdays: root.weekdays;
+            pick(iso) => { root.pick(iso); }
+            open(id) => { root.open(id); }
+        }
+        if !root.week: HorizontalLayout {
             for w in root.weekdays: Label {
                 horizontal-stretch: 1;
                 text: w;
             }
         }
-        grid := Rectangle {
+        if !root.week: grid := Rectangle {
             vertical-stretch: 1;
             property <length> cw: self.width / 7;
             property <length> ch: self.height / 6;
@@ -777,7 +1025,65 @@ component Section inherits VerticalLayout {
     }
 }
 
+component Toggle inherits Rectangle {
+    in property <string> text;
+    in property <bool> on;
+    callback toggled(bool);
+    height: Theme.scaled(44px, Theme.ui-scale);
+    border-radius: Theme.scaled(14px, Theme.ui-scale);
+    background: ta.has-hover ? Theme.surface-hi : transparent;
+    ta := TouchArea { clicked => { root.toggled(!root.on); } }
+    HorizontalLayout {
+        padding-left: Theme.scaled(12px, Theme.ui-scale);
+        padding-right: Theme.scaled(12px, Theme.ui-scale);
+        spacing: Theme.scaled(10px, Theme.ui-scale);
+        Text {
+            text: root.text;
+            color: root.on ? Theme.text : Theme.text-2;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+            overflow: elide;
+        }
+        Rectangle {
+            y: (parent.height - self.height) / 2;
+            width: Theme.scaled(40px, Theme.ui-scale);
+            height: Theme.scaled(22px, Theme.ui-scale);
+            border-radius: Theme.scaled(11px, Theme.ui-scale);
+            background: root.on ? Theme.accent : Theme.surface-hi;
+            animate background { duration: 150ms; }
+            Rectangle {
+                x: root.on ? parent.width - self.width - Theme.scaled(3px, Theme.ui-scale) : Theme.scaled(3px, Theme.ui-scale);
+                y: Theme.scaled(3px, Theme.ui-scale);
+                width: Theme.scaled(16px, Theme.ui-scale);
+                height: Theme.scaled(16px, Theme.ui-scale);
+                border-radius: Theme.scaled(8px, Theme.ui-scale);
+                background: Theme.text;
+                animate x { duration: 150ms; easing: ease-in-out; }
+            }
+        }
+    }
+}
+
+component Note inherits Text {
+    color: Theme.muted;
+    font-size: Theme.scaled(12px, Theme.ui-scale);
+    wrap: word-wrap;
+}
+
 component SettingsPage inherits Rectangle {
+    in property <bool> auto-roll;
+    in property <bool> auto-children;
+    in property <bool> auto-parent;
+    callback set-auto(string, bool);
+    in property <string> hotkey;
+    in property <string> hotkey-error;
+    callback set-hotkey(string);
+    in property <string> tasks-folder;
+    in property <string> folder-status;
+    callback set-tasks-folder(string);
+    in property <string> ics-status;
+    callback ics-export();
+    callback ics-import(string);
     in property <string> lang;
     in property <string> api-key;
     in property <string> data-path;
@@ -887,6 +1193,34 @@ component SettingsPage inherits Rectangle {
                     color: Theme.muted;
                     font-size: Theme.scaled(12px, Theme.ui-scale);
                 }
+            }
+
+            Section {
+                title: Lang.t("settings.hotkey");
+                HorizontalLayout {
+                    spacing: Theme.scaled(8px, Theme.ui-scale);
+                    hotkey-field := Field {
+                        horizontal-stretch: 1;
+                        placeholder: "Ctrl+Alt+Space";
+                        text: root.hotkey;
+                        accepted(text) => { root.set-hotkey(text); }
+                    }
+                    Chip {
+                        y: (parent.height - self.height) / 2;
+                        text: Lang.t("settings.apply");
+                        clicked => { root.set-hotkey(hotkey-field.text); }
+                    }
+                }
+                if root.hotkey-error != "": Note { text: root.hotkey-error; color: Theme.red; }
+                Note { text: Lang.t("settings.hotkey_note"); }
+            }
+
+            Section {
+                title: Lang.t("settings.auto");
+                Toggle { text: Lang.t("auto.roll"); on: root.auto-roll; toggled(v) => { root.set-auto("roll", v); } }
+                Toggle { text: Lang.t("auto.children"); on: root.auto-children; toggled(v) => { root.set-auto("children", v); } }
+                Toggle { text: Lang.t("auto.parent"); on: root.auto-parent; toggled(v) => { root.set-auto("parent", v); } }
+                Note { text: Lang.t("auto.note"); }
             }
 
             Section {
@@ -1048,6 +1382,48 @@ component SettingsPage inherits Rectangle {
                         clicked => { root.open-data-folder(); }
                     }
                 }
+                Rectangle { height: Theme.scaled(1px, Theme.ui-scale); background: Theme.line; }
+                Label { text: Lang.t("settings.sync"); color: Theme.text; }
+                HorizontalLayout {
+                    spacing: Theme.scaled(8px, Theme.ui-scale);
+                    folder-field := Field {
+                        horizontal-stretch: 1;
+                        placeholder: Lang.t("settings.sync_placeholder");
+                        text: root.tasks-folder;
+                        accepted(text) => { root.set-tasks-folder(text); }
+                    }
+                    Chip {
+                        y: (parent.height - self.height) / 2;
+                        text: Lang.t("settings.apply");
+                        clicked => { root.set-tasks-folder(folder-field.text); }
+                    }
+                }
+                if root.folder-status != "": Note { text: root.folder-status; color: Theme.text; }
+                Note { text: Lang.t("settings.sync_note"); }
+            }
+
+            Section {
+                title: Lang.t("settings.ics");
+                HorizontalLayout {
+                    spacing: Theme.scaled(8px, Theme.ui-scale);
+                    ics-field := Field {
+                        horizontal-stretch: 1;
+                        placeholder: Lang.t("settings.ics_placeholder");
+                        accepted(text) => { root.ics-import(text); }
+                    }
+                    Chip {
+                        y: (parent.height - self.height) / 2;
+                        text: Lang.t("settings.ics_import");
+                        clicked => { if (ics-field.text != "") { root.ics-import(ics-field.text); } }
+                    }
+                    Chip {
+                        y: (parent.height - self.height) / 2;
+                        text: Lang.t("settings.ics_export");
+                        clicked => { root.ics-export(); }
+                    }
+                }
+                if root.ics-status != "": Note { text: root.ics-status; color: Theme.text; }
+                Note { text: Lang.t("settings.ics_note"); }
             }
         }
     }
@@ -1208,6 +1584,415 @@ component TaskRow inherits Rectangle {
         background: root.hovered ? transparent : Theme.line;
     }
 }
+component HeadCell inherits Rectangle {
+    in property <string> key;
+    in property <string> sort;
+    in property <bool> desc;
+    callback clicked();
+    height: Theme.scaled(30px, Theme.ui-scale);
+    ta := TouchArea { clicked => { root.clicked(); } }
+    Label {
+        x: 0;
+        width: parent.width;
+        height: parent.height;
+        text: Lang.t("col." + root.key) + (root.sort == root.key ? (root.desc ? " ↓" : " ↑") : "");
+        color: ta.has-hover || root.sort == root.key ? Theme.text : Theme.muted;
+        overflow: elide;
+    }
+}
+
+component Cell inherits Text {
+    color: Theme.muted;
+    font-size: Theme.scaled(12px, Theme.ui-scale);
+    vertical-alignment: center;
+    overflow: elide;
+}
+
+component TaskTable inherits VerticalLayout {
+    in property <[Task]> tasks;
+    in property <string> sort;
+    in property <bool> desc;
+    callback sort-by(string);
+    callback toggle(int);
+    callback open(int);
+    property <length> w-project: Theme.scaled(150px, Theme.ui-scale);
+    property <length> w-date: Theme.scaled(150px, Theme.ui-scale);
+    property <length> w-small: Theme.scaled(100px, Theme.ui-scale);
+
+    HorizontalLayout {
+        padding-left: Theme.scaled(48px, Theme.ui-scale);
+        padding-right: Theme.scaled(8px, Theme.ui-scale);
+        spacing: Theme.scaled(12px, Theme.ui-scale);
+        HeadCell { key: "alpha"; sort: root.sort; desc: root.desc; horizontal-stretch: 1; clicked => { root.sort-by("alpha"); } }
+        HeadCell { key: "project"; sort: root.sort; desc: root.desc; width: root.w-project; clicked => { root.sort-by("project"); } }
+        HeadCell { key: "date"; sort: root.sort; desc: root.desc; width: root.w-date; clicked => { root.sort-by("date"); } }
+        HeadCell { key: "deadline"; sort: root.sort; desc: root.desc; width: root.w-small; clicked => { root.sort-by("deadline"); } }
+        HeadCell { key: "priority"; sort: root.sort; desc: root.desc; width: root.w-small; clicked => { root.sort-by("priority"); } }
+        HeadCell { key: "duration"; sort: root.sort; desc: root.desc; width: root.w-small; clicked => { root.sort-by("duration"); } }
+    }
+    sv := ScrollView {
+        vertical-stretch: 1;
+        VerticalLayout {
+            width: sv.visible-width;
+            alignment: start;
+            for t in root.tasks: Rectangle {
+                height: Theme.scaled(42px, Theme.ui-scale);
+                border-radius: Theme.scaled(12px, Theme.ui-scale);
+                background: row-ta.has-hover || row-check.hovered ? Theme.surface : transparent;
+                row-ta := TouchArea { clicked => { root.open(t.id); } }
+                HorizontalLayout {
+                    padding-left: Theme.scaled(16px, Theme.ui-scale);
+                    padding-right: Theme.scaled(8px, Theme.ui-scale);
+                    spacing: Theme.scaled(12px, Theme.ui-scale);
+                    row-check := Check {
+                        y: (parent.height - self.height) / 2;
+                        checked: t.done;
+                        ring: Theme.priority(t.priority);
+                        toggled => { root.toggle(t.id); }
+                    }
+                    Text {
+                        text: t.title;
+                        color: t.done ? Theme.muted : Theme.text;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                        overflow: elide;
+                    }
+                    Cell { width: root.w-project; text: t.project; }
+                    Cell { width: root.w-date; text: t.due; color: t.overdue ? Theme.red : Theme.muted; }
+                    Cell { width: root.w-small; text: t.deadline; }
+                    Cell { width: root.w-small; text: t.priority > 0 ? Lang.t("priority.\{t.priority}") : ""; color: Theme.priority(t.priority); }
+                    Cell { width: root.w-small; text: t.duration; }
+                }
+                Rectangle {
+                    y: parent.height - 1px;
+                    height: 1px;
+                    background: Theme.line;
+                }
+            }
+        }
+    }
+}
+
+component BoardColumn inherits Rectangle {
+    in property <string> title;
+    in property <[Task]> tasks;
+    in property <int> dragging: -1;
+    in property <bool> target;
+    callback toggle(int);
+    callback open(int);
+    callback drag(Task, length, length);
+    callback drop();
+    border-radius: Theme.scaled(20px, Theme.ui-scale);
+    background: Theme.sidebar;
+    border-width: 1px;
+    border-color: root.target ? Theme.accent : Theme.line;
+    VerticalLayout {
+        padding: Theme.scaled(12px, Theme.ui-scale);
+        spacing: Theme.scaled(10px, Theme.ui-scale);
+        HorizontalLayout {
+            padding-left: Theme.scaled(6px, Theme.ui-scale);
+            spacing: Theme.scaled(8px, Theme.ui-scale);
+            Label { text: root.title; }
+            Label { text: "\{root.tasks.length}"; color: Theme.accent; horizontal-stretch: 1; }
+        }
+        sv := ScrollView {
+            vertical-stretch: 1;
+            VerticalLayout {
+                width: sv.visible-width;
+                spacing: Theme.scaled(8px, Theme.ui-scale);
+                alignment: start;
+                for t in root.tasks: card := Rectangle {
+                    border-radius: Theme.scaled(14px, Theme.ui-scale);
+                    background: card-ta.has-hover || card-check.hovered ? Theme.surface-hi : Theme.surface;
+                    border-width: 1px;
+                    border-color: root.dragging == t.id ? Theme.accent : Theme.line;
+                    card-ta := TouchArea {
+                        property <length> sx;
+                        property <length> sy;
+                        property <bool> moved-far;
+                        pointer-event(e) => {
+                            if (e.button != PointerEventButton.left) { return; }
+                            if (e.kind == PointerEventKind.down) {
+                                self.sx = self.mouse-x;
+                                self.sy = self.mouse-y;
+                                self.moved-far = false;
+                            }
+                            if (e.kind == PointerEventKind.up && self.moved-far) { root.drop(); }
+                        }
+                        moved => {
+                            if (!self.pressed) { return; }
+                            if (abs((self.mouse-x - self.sx) / 1px) + abs((self.mouse-y - self.sy) / 1px) > 6) { self.moved-far = true; }
+                            if (self.moved-far) {
+                                root.drag(t, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+                            }
+                        }
+                        clicked => { if (!self.moved-far) { root.open(t.id); } }
+                    }
+                    HorizontalLayout {
+                        padding: Theme.scaled(12px, Theme.ui-scale);
+                        spacing: Theme.scaled(10px, Theme.ui-scale);
+                        VerticalLayout {
+                            alignment: start;
+                            card-check := Check {
+                                checked: t.done;
+                                ring: Theme.priority(t.priority);
+                                toggled => { root.toggle(t.id); }
+                            }
+                        }
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            alignment: start;
+                            spacing: Theme.scaled(6px, Theme.ui-scale);
+                            Text {
+                                text: t.title;
+                                color: t.done ? Theme.muted : Theme.text;
+                                wrap: word-wrap;
+                            }
+                            if t.due != "": Text {
+                                text: t.due;
+                                color: t.overdue ? Theme.red : Theme.muted;
+                                font-size: Theme.scaled(11px, Theme.ui-scale);
+                                font-weight: 700;
+                                overflow: elide;
+                            }
+                            if t.meta != "": Text {
+                                text: t.meta;
+                                color: Theme.muted;
+                                font-size: Theme.scaled(11px, Theme.ui-scale);
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+component BoardPage inherits Rectangle {
+    in property <string> title;
+    in property <[Task]> todo;
+    in property <[Task]> doing;
+    in property <[Task]> done;
+    callback set-mode(string);
+    callback toggle-chat();
+    callback add(string);
+    callback toggle(int);
+    callback open(int);
+    callback move(int, int);
+    property <Task> held;
+    property <int> dragging: -1;
+    property <length> mx;
+    property <length> my;
+    property <int> over: root.dragging < 0 ? -1 : clamp(floor((root.mx - columns.x) / (columns.width / 3)), 0, 2);
+    background: Theme.bg;
+
+    function drag(t: Task, x: length, y: length) {
+        root.held = t;
+        root.dragging = t.id;
+        root.mx = x - root.absolute-position.x;
+        root.my = y - root.absolute-position.y;
+    }
+    function drop() {
+        let col = root.over;
+        let id = root.dragging;
+        root.dragging = -1;
+        if (id >= 0) { root.move(id, col); }
+    }
+
+    VerticalLayout {
+        padding: Theme.scaled(36px, Theme.ui-scale);
+        padding-top: Theme.scaled(28px, Theme.ui-scale);
+        spacing: Theme.scaled(18px, Theme.ui-scale);
+        HorizontalLayout {
+            spacing: Theme.scaled(8px, Theme.ui-scale);
+            Text {
+                text: root.title;
+                color: Theme.text;
+                font-family: Theme.dot-font;
+                font-size: Theme.scaled(44px, Theme.ui-scale);
+                font-weight: 900;
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+                overflow: elide;
+            }
+            ModeChips { mode: "board"; project: true; pick(m) => { root.set-mode(m); } }
+            IconButton {
+                y: (parent.height - self.height) / 2;
+                icon: @image-url("icons/chat.svg");
+                clicked => { root.toggle-chat(); }
+            }
+        }
+        Field {
+            placeholder: Lang.t("task.placeholder");
+            accepted(text) => {
+                if (text != "") {
+                    root.add(text);
+                    self.text = "";
+                }
+            }
+        }
+        columns := HorizontalLayout {
+            vertical-stretch: 1;
+            spacing: Theme.scaled(12px, Theme.ui-scale);
+            BoardColumn {
+                horizontal-stretch: 1;
+                min-width: 0px;
+                preferred-width: 0px;
+                title: Lang.t("board.todo");
+                tasks: root.todo;
+                dragging: root.dragging;
+                target: root.over == 0;
+                toggle(id) => { root.toggle(id); }
+                open(id) => { root.open(id); }
+                drag(t, x, y) => { root.drag(t, x, y); }
+                drop => { root.drop(); }
+            }
+            BoardColumn {
+                horizontal-stretch: 1;
+                min-width: 0px;
+                preferred-width: 0px;
+                title: Lang.t("board.doing");
+                tasks: root.doing;
+                dragging: root.dragging;
+                target: root.over == 1;
+                toggle(id) => { root.toggle(id); }
+                open(id) => { root.open(id); }
+                drag(t, x, y) => { root.drag(t, x, y); }
+                drop => { root.drop(); }
+            }
+            BoardColumn {
+                horizontal-stretch: 1;
+                min-width: 0px;
+                preferred-width: 0px;
+                title: Lang.t("board.done");
+                tasks: root.done;
+                dragging: root.dragging;
+                target: root.over == 2;
+                toggle(id) => { root.toggle(id); }
+                open(id) => { root.open(id); }
+                drag(t, x, y) => { root.drag(t, x, y); }
+                drop => { root.drop(); }
+            }
+        }
+    }
+    if root.dragging >= 0: Rectangle {
+        x: root.mx + Theme.scaled(8px, Theme.ui-scale);
+        y: root.my + Theme.scaled(8px, Theme.ui-scale);
+        width: Theme.scaled(240px, Theme.ui-scale);
+        height: Theme.scaled(44px, Theme.ui-scale);
+        border-radius: Theme.scaled(14px, Theme.ui-scale);
+        background: Theme.surface-hi;
+        border-width: 1px;
+        border-color: Theme.accent;
+        drop-shadow-blur: Theme.scaled(18px, Theme.ui-scale);
+        drop-shadow-color: Theme.shadow;
+        Text {
+            x: Theme.scaled(14px, Theme.ui-scale);
+            width: parent.width - Theme.scaled(28px, Theme.ui-scale);
+            height: parent.height;
+            text: root.held.title;
+            color: Theme.text;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+}
+
+component Stat inherits Rectangle {
+    in property <int> value;
+    in property <string> label;
+    in property <color> tint: Theme.text;
+    horizontal-stretch: 1;
+    min-width: 0px;
+    preferred-width: 0px;
+    border-radius: Theme.scaled(20px, Theme.ui-scale);
+    background: Theme.surface;
+    VerticalLayout {
+        padding: Theme.scaled(18px, Theme.ui-scale);
+        spacing: Theme.scaled(4px, Theme.ui-scale);
+        Text {
+            text: root.value < 10 ? "0\{root.value}" : "\{root.value}";
+            color: root.tint;
+            font-family: Theme.dot-font;
+            font-size: Theme.scaled(40px, Theme.ui-scale);
+            font-weight: 900;
+        }
+        Label { text: root.label; }
+    }
+}
+
+component ReportsPage inherits Rectangle {
+    in property <ReportData> data;
+    background: Theme.bg;
+    sv := ScrollView {
+        VerticalLayout {
+            width: min(sv.visible-width, Theme.scaled(900px, Theme.ui-scale));
+            padding: Theme.scaled(36px, Theme.ui-scale);
+            padding-top: Theme.scaled(28px, Theme.ui-scale);
+            spacing: Theme.scaled(20px, Theme.ui-scale);
+            alignment: start;
+            Text {
+                text: Lang.t("nav.reports");
+                color: Theme.text;
+                font-family: Theme.dot-font;
+                font-size: Theme.scaled(44px, Theme.ui-scale);
+                font-weight: 900;
+            }
+            HorizontalLayout {
+                spacing: Theme.scaled(12px, Theme.ui-scale);
+                Stat { value: root.data.today; label: Lang.t("report.today"); tint: Theme.accent; }
+                Stat { value: root.data.week; label: Lang.t("report.week"); }
+                Stat { value: root.data.streak; label: Lang.t("report.streak"); }
+                Stat { value: root.data.overdue; label: Lang.t("report.overdue"); tint: root.data.overdue > 0 ? Theme.red : Theme.text; }
+            }
+            Label { text: Lang.t("report.days"); }
+            Rectangle {
+                height: Theme.scaled(170px, Theme.ui-scale);
+                border-radius: Theme.scaled(20px, Theme.ui-scale);
+                background: Theme.surface;
+                HorizontalLayout {
+                    padding: Theme.scaled(18px, Theme.ui-scale);
+                    spacing: Theme.scaled(8px, Theme.ui-scale);
+                    for b in root.data.bars: VerticalLayout {
+                        horizontal-stretch: 1;
+                        spacing: Theme.scaled(6px, Theme.ui-scale);
+                        Text {
+                            text: b.count > 0 ? "\{b.count}" : "";
+                            color: Theme.text;
+                            font-size: Theme.scaled(11px, Theme.ui-scale);
+                            horizontal-alignment: center;
+                        }
+                        Rectangle {
+                            vertical-stretch: 1;
+                            Rectangle {
+                                width: min(parent.width, Theme.scaled(28px, Theme.ui-scale));
+                                height: max(Theme.scaled(3px, Theme.ui-scale), parent.height * b.count / root.data.max);
+                                y: parent.height - self.height;
+                                border-radius: Theme.scaled(4px, Theme.ui-scale);
+                                background: b.count == 0 ? Theme.line : b.today ? Theme.accent : Theme.text;
+                            }
+                        }
+                        Text {
+                            text: b.label;
+                            color: b.today ? Theme.accent : Theme.muted;
+                            font-size: Theme.scaled(11px, Theme.ui-scale);
+                            horizontal-alignment: center;
+                        }
+                    }
+                }
+            }
+            Label { text: Lang.t("report.recent"); }
+            if root.data.recent.length == 0: Text { text: Lang.t("report.empty"); color: Theme.muted; }
+            for r in root.data.recent: HorizontalLayout {
+                spacing: Theme.scaled(12px, Theme.ui-scale);
+                Text { text: r.title; color: Theme.text; horizontal-stretch: 1; overflow: elide; }
+                Text { text: r.meta; color: Theme.muted; font-size: Theme.scaled(11px, Theme.ui-scale); vertical-alignment: center; }
+            }
+        }
+    }
+}
+
 component TextArea inherits Rectangle {
     in property <string> placeholder;
     in property <length> min-h: Theme.scaled(40px, Theme.ui-scale);
@@ -1325,6 +2110,10 @@ component ChatPanel inherits Rectangle {
                     text: Lang.t("chat.empty");
                     color: Theme.muted;
                     wrap: word-wrap;
+                }
+                if root.messages.length == 0: HorizontalLayout {
+                    alignment: start;
+                    Chip { text: Lang.t("chat.plan"); clicked => { if (!root.busy) { root.send(Lang.t("chat.plan_prompt")); } } }
                 }
                 for m in root.messages: HorizontalLayout {
                     spacing: Theme.scaled(8px, Theme.ui-scale);
@@ -1497,13 +2286,23 @@ component ChoiceRow inherits Rectangle {
 component NewTaskModal inherits Modal {
     in property <[ProjectItem]> projects;
     in-out property <int> project: -1;
+    property <string> understood;
     callback create(string, int);
+    callback preview(string) -> string;
+    callback paste();
 
     ModalTitle { text: Lang.t("new.title"); }
     title-field := Field {
         placeholder: Lang.t("new.placeholder");
         init => { self.focus(); }
+        edited(text) => { root.understood = root.preview(text); }
         accepted => { root.submit(); }
+    }
+    Text {
+        text: root.understood != "" ? root.understood : Lang.t("new.hint");
+        color: root.understood != "" ? Theme.accent : Theme.muted;
+        font-size: Theme.scaled(12px, Theme.ui-scale);
+        wrap: word-wrap;
     }
     Label { text: Lang.t("new.project"); }
     ScrollView {
@@ -1526,6 +2325,10 @@ component NewTaskModal inherits Modal {
     HorizontalLayout {
         spacing: Theme.scaled(8px, Theme.ui-scale);
         alignment: end;
+        Chip {
+            text: Lang.t("ai.paste");
+            clicked => { root.paste(); }
+        }
         Chip {
             text: Lang.t("new.cancel");
             clicked => { root.dismiss(); }
@@ -1616,7 +2419,81 @@ component SearchModal inherits Modal {
     }
 }
 
+component EditField inherits VerticalLayout {
+    in property <string> key;
+    in property <string> value;
+    callback commit(string) -> bool;
+    property <bool> bad;
+    spacing: Theme.scaled(6px, Theme.ui-scale);
+    horizontal-stretch: 1;
+    changed value => {
+        if (!field.focused) { field.text = root.value; }
+    }
+    function normalize() {
+        if (!root.bad) { field.text = root.value; }
+    }
+    Label { text: Lang.t("detail." + root.key); }
+    field := Field {
+        height: Theme.scaled(36px, Theme.ui-scale);
+        placeholder: Lang.t("detail." + root.key + "_hint");
+        text: root.value;
+        invalid: root.bad;
+        edited(text) => { root.bad = !root.commit(text); }
+        accepted => { root.normalize(); }
+        changed focused => { if (!self.focused) { root.normalize(); } }
+    }
+}
+
+component LinesModal inherits Modal {
+    in property <bool> break-down;
+    in property <bool> busy;
+    in property <string> error;
+    in property <string> result;
+    callback run(string, bool);
+    callback create(string, bool);
+    card-width: Theme.scaled(640px, Theme.ui-scale);
+    // Cada resposta nova entra na caixa editável antes de virar tarefa.
+    changed result => { if (root.result != "") { area.text = root.result; root.ready = true; } }
+    property <bool> ready;
+    init => { if (root.break-down) { root.run("", true); } }
+
+    ModalTitle { text: root.break-down ? Lang.t("ai.break_title") : Lang.t("ai.paste_title"); }
+    Text {
+        text: root.busy ? Lang.t("ai.busy") : root.ready ? Lang.t("ai.review") : root.break-down ? "" : Lang.t("ai.paste_note");
+        color: root.busy ? Theme.accent : Theme.muted;
+        font-size: Theme.scaled(12px, Theme.ui-scale);
+        wrap: word-wrap;
+    }
+    area := TextArea {
+        placeholder: Lang.t("ai.paste_placeholder");
+        min-h: Theme.scaled(200px, Theme.ui-scale);
+        max-h: Theme.scaled(380px, Theme.ui-scale);
+        border-radius: Theme.scaled(16px, Theme.ui-scale);
+        background: Theme.surface-hi;
+        border-width: Theme.scaled(1px, Theme.ui-scale);
+        border-color: self.focused ? Theme.focus : Theme.line;
+        init => { self.focus(); }
+    }
+    if root.error != "": Text { text: root.error; color: Theme.red; font-size: Theme.scaled(12px, Theme.ui-scale); wrap: word-wrap; }
+    HorizontalLayout {
+        spacing: Theme.scaled(8px, Theme.ui-scale);
+        alignment: end;
+        Chip { text: Lang.t("new.cancel"); clicked => { root.dismiss(); } }
+        Chip {
+            text: root.break-down ? Lang.t("ai.again") : Lang.t("ai.extract");
+            clicked => { if (!root.busy) { root.run(area.text, root.break-down); } }
+        }
+        PrimaryButton {
+            text: Lang.t("ai.create");
+            clicked => { if (!root.busy && area.text != "") { root.create(area.text, root.break-down); } }
+        }
+    }
+}
+
 component DetailModal inherits Modal {
+    in property <[DetailField]> fields;
+    callback set-field(string, string) -> bool;
+    callback break-down();
     in property <TaskDetail> task;
     callback toggle();
     callback set-title(string);
@@ -1662,6 +2539,18 @@ component DetailModal inherits Modal {
             text: Lang.t("priority.\{p}");
             active: root.task.priority == p;
             clicked => { root.set-priority(p); }
+        }
+    }
+
+    for row in 4: HorizontalLayout {
+        spacing: Theme.scaled(12px, Theme.ui-scale);
+        for col in 2: EditField {
+            min-width: 0px;
+            preferred-width: 0px;
+            property <int> at: row * 2 + col;
+            key: root.fields[self.at].key;
+            value: root.fields[self.at].value;
+            commit(v) => { return root.set-field(self.key, v); }
         }
     }
 
@@ -1730,6 +2619,11 @@ component DetailModal inherits Modal {
 
     HorizontalLayout {
         alignment: end;
+        spacing: Theme.scaled(8px, Theme.ui-scale);
+        Chip {
+            text: Lang.t("ai.break");
+            clicked => { root.break-down(); }
+        }
         Chip {
             text: Lang.t("detail.close");
             clicked => { root.dismiss(); }
@@ -1738,11 +2632,12 @@ component DetailModal inherits Modal {
 }
 
 component RenameModal inherits Modal {
+    in property <string> heading: Lang.t("rename.title");
     in property <string> name;
     callback save(string);
     card-width: Theme.scaled(440px, Theme.ui-scale);
 
-    ModalTitle { text: Lang.t("rename.title"); }
+    ModalTitle { text: root.heading; }
     name-field := Field {
         text: root.name;
         init => { self.focus(); }
@@ -1809,6 +2704,8 @@ component ProjectMenu inherits Rectangle {
             spacing: Theme.scaled(2px, Theme.ui-scale);
             MenuItem { text: Lang.t("menu.rename"); clicked => { root.action("rename"); } }
             MenuItem { text: Lang.t("menu.duplicate"); clicked => { root.action("duplicate"); } }
+            MenuItem { text: Lang.t("menu.folder"); clicked => { root.action("folder"); } }
+            MenuItem { text: Lang.t("menu.template"); clicked => { root.action("template"); } }
             if root.recent: MenuItem { text: Lang.t("menu.unrecent"); clicked => { root.action("unrecent"); } }
             Rectangle { height: Theme.scaled(1px, Theme.ui-scale); background: Theme.line; }
             MenuItem { text: Lang.t("menu.trash"); danger: true; clicked => { root.action("trash"); } }
@@ -1880,7 +2777,7 @@ component MapPage inherits Rectangle {
     in property <[MapNode]> nodes;
     in property <[MapEdge]> edges;
     in property <MapBounds> bounds;
-    callback to-list();
+    callback set-mode(string);
     callback toggle-chat();
     callback add-child(int) -> int;
     callback add-sibling(int) -> int;
@@ -1975,26 +2872,25 @@ component MapPage inherits Rectangle {
                 overflow: elide;
                 horizontal-stretch: 1;
             }
-            Chip { y: (parent.height - self.height) / 2; text: Lang.t("view.list"); clicked => { root.to-list(); } }
-            Chip { y: (parent.height - self.height) / 2; text: Lang.t("view.map"); active: true; }
+            ModeChips { mode: "map"; project: true; pick(m) => { root.set-mode(m); } }
             Rectangle { width: Theme.scaled(8px, Theme.ui-scale); }
             Chip {
-                y: (parent.height - self.height) / 2;
+                y: (parent.height - self.height) / 2 + Theme.scaled(8px, Theme.ui-scale);
                 text: Lang.t("map.add");
                 clicked => { root.start(root.add-child(0)); }
             }
             Chip {
-                y: (parent.height - self.height) / 2;
+                y: (parent.height - self.height) / 2 + Theme.scaled(8px, Theme.ui-scale);
                 text: Lang.t("map.reset");
                 clicked => {
                     root.reset();
                     root.fit();
                 }
             }
-            Chip { y: (parent.height - self.height) / 2; text: Lang.t("map.fit"); clicked => { root.fit(); } }
-            Chip { y: (parent.height - self.height) / 2; text: "\{round(root.zoom * 100)}%"; clicked => { root.zoom-at(1, canvas.width / 2, canvas.height / 2); } }
+            Chip { y: (parent.height - self.height) / 2 + Theme.scaled(8px, Theme.ui-scale); text: Lang.t("map.fit"); clicked => { root.fit(); } }
+            Chip { y: (parent.height - self.height) / 2 + Theme.scaled(8px, Theme.ui-scale); text: "\{round(root.zoom * 100)}%"; clicked => { root.zoom-at(1, canvas.width / 2, canvas.height / 2); } }
             IconButton {
-                y: (parent.height - self.height) / 2;
+                y: (parent.height - self.height) / 2 + Theme.scaled(8px, Theme.ui-scale);
                 icon: @image-url("icons/chat.svg");
                 clicked => { root.toggle-chat(); }
             }
@@ -2360,12 +3256,65 @@ export component AppWindow inherits Window {
     callback cal-shift(int);
     callback cal-pick(string);
     callback toggle-collapse(int);
-    property <bool> page-open: (root.map-mode && root.current-project >= 0) || root.view == "calendar" || root.view == "trash" || root.view == "settings";
-    in property <bool> map-mode;
+    property <bool> page-open: (root.current-project >= 0 && (root.mode == "map" || root.mode == "board")) || root.view == "calendar" || root.view == "trash" || root.view == "settings" || root.view == "reports";
+    property <bool> filtering: root.view == "filters" || root.current-filter >= 0;
+    in property <string> mode: "list";
+    callback set-mode(string);
+    in property <bool> sort-desc;
+    callback sort-by(string);
+    callback quick-preview(string) -> string;
+    property <string> understood;
+    in property <string> query;
+    in property <int> current-filter: -1;
+    in property <[string]> saved-filters;
+    in property <[string]> labels;
+    callback set-query(string);
+    callback save-filter(string);
+    callback delete-filter();
+    in property <[SideRow]> project-rows;
+    in property <[ProjectItem]> templates;
+    callback toggle-folder(string);
+    callback set-folder(int, string);
+    callback use-template(int, string);
+    in property <[Task]> board-todo;
+    in property <[Task]> board-doing;
+    in property <[Task]> board-done;
+    callback board-move(int, int);
+    in property <bool> cal-week;
+    in property <[CalBlock]> cal-blocks;
+    callback set-cal-week(bool);
+    in property <ReportData> report;
+    in property <[DetailField]> detail-fields;
+    callback detail-set(string, string) -> bool;
+    in-out property <bool> ai-busy;
+    in-out property <string> ai-error;
+    in-out property <string> ai-result;
+    callback ai-lines(string, bool);
+    callback create-lines(string, bool);
+    in property <bool> auto-roll;
+    in property <bool> auto-children;
+    in property <bool> auto-parent;
+    callback set-auto(string, bool);
+    in property <string> hotkey;
+    in property <string> hotkey-error;
+    callback set-hotkey(string);
+    in property <string> tasks-folder;
+    in property <string> folder-status;
+    callback set-tasks-folder(string);
+    in property <string> ics-status;
+    callback ics-export();
+    callback ics-import(string);
+    in property <bool> save-failed;
+    in-out property <string> snack;
+    callback undo(bool);
+    Timer {
+        interval: 7s;
+        running: root.snack != "";
+        triggered => { root.snack = ""; }
+    }
     in property <[MapNode]> map-nodes;
     in property <[MapEdge]> map-edges;
     in property <MapBounds> map-bounds;
-    callback set-map-mode(bool);
     callback map-add-child(int) -> int;
     callback map-add-sibling(int) -> int;
     callback map-add-at(float, float) -> int;
@@ -2431,6 +3380,11 @@ export component AppWindow inherits Window {
     default-font-size: Theme.scaled(13px, Theme.ui-scale);
     forward-focus: keys;
 
+    function open-lines(which: string) {
+        root.ai-error = "";
+        root.ai-result = "";
+        root.modal = which;
+    }
     function open-search() {
         root.search("");
         root.modal = "search";
@@ -2459,8 +3413,12 @@ export component AppWindow inherits Window {
                 Sidebar {
                     collapsed: root.collapsed;
                     view: root.view;
-                    projects: root.projects;
+                    projects: root.project-rows;
                     recents: root.recents;
+                    templates: root.templates;
+                    filters: root.saved-filters;
+                    toggle-folder(f) => { root.toggle-folder(f); }
+                    use-template(i, name) => { root.use-template(i, name); }
                     new-task => { root.modal = "new"; }
                     open-search => { root.open-search(); }
                     select(v) => { root.select(v); }
@@ -2511,17 +3469,22 @@ export component AppWindow inherits Window {
                                 vertical-alignment: center;
                                 horizontal-stretch: 1;
                             }
-                            if root.current-project >= 0: Chip {
-                                y: (parent.height - self.height) / 2;
-                                text: Lang.t("view.list");
-                                active: true;
+                            ModeChips {
+                                mode: root.mode;
+                                project: root.current-project >= 0;
+                                pick(m) => { root.set-mode(m); }
                             }
-                            if root.current-project >= 0: Chip {
+                            IconButton {
                                 y: (parent.height - self.height) / 2;
-                                text: Lang.t("view.map");
-                                clicked => { root.set-map-mode(true); }
+                                icon: @image-url("icons/chat.svg");
+                                tint: root.chat-open ? Theme.accent : Theme.muted;
+                                clicked => { root.chat-open = !root.chat-open; }
                             }
-                            if root.current-project >= 0: Rectangle { width: Theme.scaled(8px, Theme.ui-scale); }
+                        }
+
+                        HorizontalLayout {
+                            spacing: Theme.scaled(8px, Theme.ui-scale);
+                            alignment: start;
                             for opt in [{ key: "all", label: Lang.t("filter.all") }, { key: "open", label: Lang.t("filter.open") }, { key: "done", label: Lang.t("filter.done") }]: Chip {
                                 y: (parent.height - self.height) / 2;
                                 text: opt.label;
@@ -2534,25 +3497,74 @@ export component AppWindow inherits Window {
                                 text: Lang.t("sort.label") + " · " + Lang.t("sort." + root.sort);
                                 clicked => { root.cycle-sort(); }
                             }
-                            IconButton {
-                                y: (parent.height - self.height) / 2;
-                                icon: @image-url("icons/chat.svg");
-                                tint: root.chat-open ? Theme.accent : Theme.muted;
-                                clicked => { root.chat-open = !root.chat-open; }
-                            }
                         }
 
-                        Field {
+                        if !root.filtering: Field {
                             placeholder: Lang.t("task.placeholder");
+                            edited(text) => { root.understood = root.quick-preview(text); }
                             accepted(text) => {
                                 if (text != "") {
                                     root.add(text);
                                     self.text = "";
+                                    root.understood = "";
+                                }
+                            }
+                        }
+                        if !root.filtering && root.understood != "": Text {
+                            text: "  " + root.understood;
+                            color: Theme.accent;
+                            font-size: Theme.scaled(12px, Theme.ui-scale);
+                            overflow: elide;
+                        }
+                        if root.filtering: HorizontalLayout {
+                            spacing: Theme.scaled(8px, Theme.ui-scale);
+                            query-field := Field {
+                                horizontal-stretch: 2;
+                                placeholder: Lang.t("filters.placeholder");
+                                text: root.query;
+                                init => { self.focus(); }
+                                edited(text) => { root.set-query(text); }
+                                property <string> outside: root.query;
+                                changed outside => { if (self.text != self.outside) { self.text = self.outside; } }
+                            }
+                            if root.current-filter < 0: Field {
+                                horizontal-stretch: 1;
+                                placeholder: Lang.t("filters.name");
+                                accepted(text) => {
+                                    root.save-filter(text);
+                                    self.text = "";
+                                }
+                            }
+                            if root.current-filter >= 0: Chip {
+                                y: (parent.height - self.height) / 2;
+                                text: Lang.t("filters.delete");
+                                clicked => { root.delete-filter(); }
+                            }
+                        }
+                        if root.view == "filters" && root.labels.length > 0: labels-sv := ScrollView {
+                            height: Theme.scaled(44px, Theme.ui-scale);
+                            HorizontalLayout {
+                                height: Theme.scaled(30px, Theme.ui-scale);
+                                spacing: Theme.scaled(6px, Theme.ui-scale);
+                                alignment: start;
+                                for l in root.labels: Chip {
+                                    text: "@" + l;
+                                    active: root.query == "@" + l;
+                                    clicked => { root.set-query("@" + l); }
                                 }
                             }
                         }
 
-                        ScrollView {
+                        if root.mode == "table": TaskTable {
+                            vertical-stretch: 1;
+                            tasks: root.tasks;
+                            sort: root.sort;
+                            desc: root.sort-desc;
+                            sort-by(k) => { root.sort-by(k); }
+                            toggle(id) => { root.toggle(id); }
+                            open(id) => { root.open-detail(id); }
+                        }
+                        if root.mode != "table": ScrollView {
                             vertical-stretch: 1;
                             VerticalLayout {
                                 spacing: Theme.scaled(2px, Theme.ui-scale);
@@ -2571,18 +3583,31 @@ export component AppWindow inherits Window {
                         }
 
                         Text {
-                            text: root.view == "filters" ? Lang.t("empty.filters")
+                            text: root.view == "filters" && root.query == "" ? Lang.t("empty.filters")
                                 : root.tasks.length == 0 ? Lang.t("empty.tasks") : "";
                             color: Theme.muted;
                             horizontal-alignment: center;
                         }
                     }
-                    if root.map-mode && root.current-project >= 0: MapPage {
+                    if root.mode == "board" && root.current-project >= 0: BoardPage {
+                        title: root.view-title;
+                        todo: root.board-todo;
+                        doing: root.board-doing;
+                        done: root.board-done;
+                        set-mode(m) => { root.set-mode(m); }
+                        toggle-chat => { root.chat-open = !root.chat-open; }
+                        add(t) => { root.add(t); }
+                        toggle(id) => { root.toggle(id); }
+                        open(id) => { root.open-detail(id); }
+                        move(id, col) => { root.board-move(id, col); }
+                    }
+                    if root.view == "reports": ReportsPage { data: root.report; }
+                    if root.mode == "map" && root.current-project >= 0: MapPage {
                         title: root.view-title;
                         nodes: root.map-nodes;
                         edges: root.map-edges;
                         bounds: root.map-bounds;
-                        to-list => { root.set-map-mode(false); }
+                        set-mode(m) => { root.set-mode(m); }
                         toggle-chat => { root.chat-open = !root.chat-open; }
                         add-child(id) => { return root.map-add-child(id); }
                         add-sibling(id) => { return root.map-add-sibling(id); }
@@ -2603,6 +3628,10 @@ export component AppWindow inherits Window {
                         weekdays: root.cal-weekdays;
                         shift(n) => { root.cal-shift(n); }
                         pick(iso) => { root.cal-pick(iso); }
+                        week: root.cal-week;
+                        blocks: root.cal-blocks;
+                        set-week(w) => { root.set-cal-week(w); }
+                        open(id) => { root.open-detail(id); }
                     }
 
                     if root.view == "trash": TrashPage {
@@ -2624,6 +3653,19 @@ export component AppWindow inherits Window {
                         set-openrouter-key(k) => { root.set-openrouter-key(k); }
                         set-openrouter-model(m) => { root.set-openrouter-model(m); }
                         open-data-folder => { root.open-data-folder(); }
+                        auto-roll: root.auto-roll;
+                        auto-children: root.auto-children;
+                        auto-parent: root.auto-parent;
+                        set-auto(k, v) => { root.set-auto(k, v); }
+                        hotkey: root.hotkey;
+                        hotkey-error: root.hotkey-error;
+                        set-hotkey(h) => { root.set-hotkey(h); }
+                        tasks-folder: root.tasks-folder;
+                        folder-status: root.folder-status;
+                        set-tasks-folder(p) => { root.set-tasks-folder(p); }
+                        ics-status: root.ics-status;
+                        ics-export => { root.ics-export(); }
+                        ics-import(p) => { root.ics-import(p); }
                         mcp-url: root.mcp-url;
                         mcp-clients: root.mcp-clients;
                         dark: root.dark;
@@ -2659,6 +3701,8 @@ export component AppWindow inherits Window {
                 root.create-task(title, project);
                 root.modal = "";
             }
+            preview(text) => { return root.quick-preview(text); }
+            paste => { root.open-lines("lines"); }
         }
         if root.modal == "search": SearchModal {
             results: root.search-results;
@@ -2668,6 +3712,9 @@ export component AppWindow inherits Window {
         }
         if root.modal == "detail": DetailModal {
             task: root.detail;
+            fields: root.detail-fields;
+            set-field(k, v) => { return root.detail-set(k, v); }
+            break-down => { root.open-lines("break"); }
             dismiss => { root.modal = ""; }
             toggle => { root.detail-toggle(); }
             set-title(t) => { root.detail-title(t); }
@@ -2676,6 +3723,30 @@ export component AppWindow inherits Window {
             add-sub(t) => { root.sub-add(t); }
             toggle-sub(i) => { root.sub-toggle(i); }
             remove-sub(i) => { root.sub-remove(i); }
+        }
+        if root.modal == "lines" || root.modal == "break": LinesModal {
+            break-down: root.modal == "break";
+            busy: root.ai-busy;
+            error: root.ai-error;
+            result: root.ai-result;
+            dismiss => { root.modal = ""; }
+            run(text, b) => {
+                root.ai-result = "";
+                root.ai-lines(text, b);
+            }
+            create(lines, b) => {
+                root.create-lines(lines, b);
+                root.modal = b ? "detail" : "";
+            }
+        }
+        if root.modal == "folder": RenameModal {
+            heading: Lang.t("folder.title");
+            name: root.rename-name;
+            dismiss => { root.modal = ""; }
+            save(name) => {
+                root.set-folder(root.rename-idx, name);
+                root.modal = "";
+            }
         }
         if root.modal == "rename": RenameModal {
             name: root.rename-name;
@@ -2693,6 +3764,34 @@ export component AppWindow inherits Window {
             action(a) => {
                 root.project-action(a, root.menu-idx);
                 root.menu-idx = -1;
+            }
+        }
+
+        if root.snack != "" || root.save-failed: Rectangle {
+            x: (root.width - self.width) / 2;
+            y: root.height - self.height - Theme.scaled(28px, Theme.ui-scale);
+            width: snack-row.preferred-width;
+            height: Theme.scaled(46px, Theme.ui-scale);
+            border-radius: Theme.scaled(23px, Theme.ui-scale);
+            background: Theme.surface-hi;
+            border-width: 1px;
+            border-color: root.save-failed ? Theme.red : Theme.line;
+            drop-shadow-blur: Theme.scaled(20px, Theme.ui-scale);
+            drop-shadow-color: Theme.shadow;
+            snack-row := HorizontalLayout {
+                padding-left: Theme.scaled(20px, Theme.ui-scale);
+                padding-right: Theme.scaled(8px, Theme.ui-scale);
+                spacing: Theme.scaled(14px, Theme.ui-scale);
+                Text {
+                    text: root.save-failed ? Lang.t("snack.save_failed") : root.snack;
+                    color: root.save-failed ? Theme.red : Theme.text;
+                    vertical-alignment: center;
+                }
+                Chip {
+                    y: (parent.height - self.height) / 2;
+                    text: Lang.t("snack.undo");
+                    clicked => { root.undo(true); }
+                }
             }
         }
 
@@ -2720,12 +3819,72 @@ export component AppWindow inherits Window {
                 root.chat-open = !root.chat-open;
                 return accept;
             }
+            if (root.modal == "" && e.modifiers.control && (e.text == "z" || e.text == "Z" || e.text == "\u{1a}")) {
+                root.undo(!e.modifiers.shift);
+                return accept;
+            }
+            if (root.modal == "" && e.modifiers.control && (e.text == "y" || e.text == "Y" || e.text == "\u{19}")) {
+                root.undo(false);
+                return accept;
+            }
             if (e.modifiers.control && (e.text == "k" || e.text == "K" || e.text == "\u{b}")) {
                 root.open-search();
                 return accept;
             }
             if (e.modifiers.control && (e.text == "n" || e.text == "N" || e.text == "\u{e}")) {
                 root.modal = "new";
+                return accept;
+            }
+            reject
+        }
+    }
+}
+export component QuickWindow inherits Window {
+    in property <bool> dark: true;
+    in property <color> accent: #D71921;
+    in property <int> ui-scale: 100;
+    in-out property <string> text <=> field.text;
+    property <string> understood;
+    callback open();
+    callback add(string);
+    callback dismiss();
+    callback preview(string) -> string;
+    public function start() {
+        Theme.dark = root.dark;
+        Theme.accent = root.accent;
+        Theme.ui-scale = root.ui-scale;
+        root.understood = "";
+        field.focus();
+    }
+    title: "to-dolis";
+    icon: @image-url("icons/ico.svg");
+    no-frame: true;
+    always-on-top: true;
+    width: Theme.scaled(620px, Theme.ui-scale);
+    height: Theme.scaled(112px, Theme.ui-scale);
+    background: Theme.surface;
+    default-font-family: "JetBrains Mono";
+    default-font-size: Theme.scaled(13px, Theme.ui-scale);
+    FocusScope {
+        VerticalLayout {
+            padding: Theme.scaled(18px, Theme.ui-scale);
+            spacing: Theme.scaled(12px, Theme.ui-scale);
+            field := Field {
+                background: Theme.bg;
+                placeholder: Lang.t("new.placeholder");
+                edited(text) => { root.understood = root.preview(text); }
+                accepted(text) => { if (text != "") { root.add(text); } }
+            }
+            Text {
+                text: root.understood != "" ? root.understood : Lang.t("new.hint");
+                color: root.understood != "" ? Theme.accent : Theme.muted;
+                font-size: Theme.scaled(12px, Theme.ui-scale);
+                overflow: elide;
+            }
+        }
+        key-pressed(e) => {
+            if (e.text == Key.Escape) {
+                root.dismiss();
                 return accept;
             }
             reject
