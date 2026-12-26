@@ -1,5 +1,6 @@
 
 use crate::data::{Data, Stored};
+use crate::{quick, views};
 use chrono::{Local, NaiveDate};
 use serde_json::{Value, json};
 use tiny_http::{Header, Method, Response, Server};
@@ -31,11 +32,16 @@ pub fn serve(port: u16, dispatch: Box<Dispatch>, show: Box<dyn Fn() + Send>) -> 
 }
 
 fn respond(req: &mut tiny_http::Request, dispatch: &Dispatch) -> (u16, String) {
-    if req.url().split('?').next() != Some("/mcp") {
+    let path = req.url().split('?').next().unwrap_or_default().to_string();
+    let tool = path.strip_prefix("/api").map(|t| t.trim_matches('/').to_string());
+    if path != "/mcp" && !path.starts_with("/api/") && path != "/api" {
         return (404, String::new());
     }
     if has_foreign_origin(req) {
         return (403, String::new());
+    }
+    if tool.as_deref() == Some("") && *req.method() == Method::Get {
+        return (200, pretty(tools()));
     }
     if *req.method() != Method::Post {
         return (405, String::new());
@@ -43,6 +49,9 @@ fn respond(req: &mut tiny_http::Request, dispatch: &Dispatch) -> (u16, String) {
     let mut body = String::new();
     if req.as_reader().read_to_string(&mut body).is_err() {
         return (400, String::new());
+    }
+    if let Some(tool) = tool {
+        return rest(&tool, &body, dispatch);
     }
     let msg = match serde_json::from_str::<Value>(&body) {
         Ok(msg) => msg,
@@ -53,6 +62,29 @@ fn respond(req: &mut tiny_http::Request, dispatch: &Dispatch) -> (u16, String) {
         None => (202, String::new()),
     }
 }
+
+/// `POST /api/<ferramenta>` com os argumentos em JSON: as mesmas ferramentas do MCP, para scripts.
+fn rest(tool: &str, body: &str, dispatch: &Dispatch) -> (u16, String) {
+    let fail = |status: u16, e: &str| (status, json!({ "error": e }).to_string());
+    if !tools().as_array().unwrap().iter().any(|t| t["name"] == tool) {
+        return fail(404, &format!("unknown tool: {tool}"));
+    }
+    let args = match serde_json::from_str::<Value>(if body.trim().is_empty() { "{}" } else { body }) {
+        Ok(args) if args.is_object() => args,
+        _ => return fail(400, "body must be a JSON object"),
+    };
+    let msg = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": tool, "arguments": args } });
+    let resp = dispatch(msg).unwrap_or_default();
+    let text = resp["result"]["content"][0]["text"].as_str().unwrap_or_default();
+    if text.is_empty() || resp["result"]["isError"] == true {
+        return fail(400, text);
+    }
+    match serde_json::from_str::<Value>(text) {
+        Ok(v) if v.is_object() => (200, text.to_string()),
+        _ => (200, json!({ "result": text }).to_string()),
+    }
+}
+
 fn has_foreign_origin(req: &tiny_http::Request) -> bool {
     req.headers().iter().find(|h| h.field.equiv("Origin")).is_some_and(|h| !is_local_origin(h.value.as_str()))
 }
@@ -95,12 +127,17 @@ pub fn handle(msg: &Value, data: &mut Data) -> (Option<Value>, bool) {
         "tools/call" => {
             let name = msg["params"]["name"].as_str().unwrap_or_default();
             let args = &msg["params"]["arguments"];
+            let before = data.clone();
             match call(data, name, args) {
                 Ok((text, did_change)) => {
                     changed = did_change;
                     json!({ "content": [{ "type": "text", "text": text }] })
                 }
-                Err(e) => json!({ "content": [{ "type": "text", "text": e }], "isError": true }),
+                // Erro no meio não deixa a tarefa pela metade.
+                Err(e) => {
+                    *data = before;
+                    json!({ "content": [{ "type": "text", "text": e }], "isError": true })
+                }
             }
         }
         other => return (Some(error(id, -32601, &format!("method not found: {other}"))), false),
@@ -115,6 +152,13 @@ fn tools() -> Value {
         "due": { "type": "string", "description": "Due date as YYYY-MM-DD. Empty string clears it." },
         "priority": { "type": "integer", "minimum": 0, "maximum": 3, "description": "0 = none, 1 = high, 2 = medium, 3 = low" },
         "notes": { "type": "string" },
+        "time": { "type": "string", "description": "Time of day as HH:MM (needs due). Empty string clears it." },
+        "duration": { "type": "integer", "minimum": 0, "maximum": 1440, "description": "Expected duration in minutes, 0 = none" },
+        "deadline": { "type": "string", "description": "Hard deadline as YYYY-MM-DD, separate from due (the day it is planned for). Empty string clears it." },
+        "repeat": { "type": "string", "description": "day:N, week:N, month:N, month:N@DAY, year:N, weekday, or text such as 'every monday'. Empty string clears it." },
+        "remind": { "type": "integer", "minimum": -1, "maximum": 43200, "description": "Notify this many minutes before the due time, 0 = on time, -1 = no reminder" },
+        "labels": { "type": "array", "items": { "type": "string" }, "description": "Replaces the labels, without @" },
+        "doing": { "type": "boolean", "description": "In progress (middle column of the board)" },
     });
     let with = |extra: Value| {
         let mut props = task_fields.clone();
@@ -130,6 +174,7 @@ fn tools() -> Value {
                 "status": { "type": "string", "enum": ["open", "done", "all"], "description": "Default: open" },
                 "due": { "type": "string", "enum": ["today", "overdue", "upcoming"], "description": "today = due today or earlier" },
                 "query": { "type": "string", "description": "Case-insensitive search in title and notes" },
+                "label": { "type": "string", "description": "Only tasks with this label, without @" },
                 "parent": { "type": "integer", "description": "Only the direct children of this task id (0 = top-level tasks)" },
             }},
             "annotations": { "readOnlyHint": true },
@@ -147,6 +192,17 @@ fn tools() -> Value {
                 "parent": { "type": "integer", "description": "Parent task id; the child goes into the parent's project" },
                 "subtasks": { "type": "array", "items": { "type": "string" }, "description": "Titles of child tasks to create under it" },
             })), "required": ["title"] },
+        },
+        {
+            "name": "quick_add",
+            "description": "Create a task from one line of text, in Portuguese or English, e.g. 'pay bill tomorrow 3pm for 30min #Home !high @bills every month'. #Project must already exist. Numeric dates are DD/MM.",
+            "inputSchema": { "type": "object", "properties": { "text": { "type": "string" } }, "required": ["text"] },
+        },
+        {
+            "name": "completed_report",
+            "description": "Completed tasks per day over the last days, plus totals for today, this week and the current streak.",
+            "inputSchema": { "type": "object", "properties": { "days": { "type": "integer", "minimum": 1, "maximum": 365, "description": "Default: 14" } } },
+            "annotations": { "readOnlyHint": true },
         },
         {
             "name": "update_task",
@@ -223,6 +279,13 @@ fn task_json(data: &Data, t: &Stored) -> Value {
         "due": t.due,
         "priority": t.priority,
         "notes": t.notes,
+        "time": t.time,
+        "duration": t.duration,
+        "deadline": t.deadline,
+        "repeat": t.repeat,
+        "remind": t.remind,
+        "labels": t.labels,
+        "doing": t.doing,
         "children": children,
     })
 }
@@ -269,6 +332,43 @@ fn apply_fields(data: &mut Data, i: usize, args: &Value) -> Result<(), String> {
     if let Some(notes) = str_arg(args, "notes") {
         data.tasks[i].notes = notes.into();
     }
+    if let Some(time) = str_arg(args, "time") {
+        data.tasks[i].time = match time.trim() {
+            "" => None,
+            s => Some(quick::parse_time(s).ok_or(format!("invalid time (use HH:MM): {s}"))?.format("%H:%M").to_string()),
+        };
+    }
+    if let Some(d) = args.get("duration") {
+        data.tasks[i].duration = d.as_u64().filter(|&d| d <= 1440).ok_or("duration must be 0..1440 minutes")? as u32;
+    }
+    if let Some(d) = str_arg(args, "deadline") {
+        data.tasks[i].deadline = parse_due(d)?;
+    }
+    if let Some(r) = str_arg(args, "repeat").map(str::trim) {
+        let today = Local::now().date_naive();
+        let (rule, first) = match r {
+            "" => (String::new(), None),
+            r if quick::valid_repeat(r) => (r.to_string(), Some(today)),
+            r => quick::parse_repeat(r, today).ok_or(format!("invalid repeat: {r}"))?,
+        };
+        data.tasks[i].repeat = rule;
+        // Sem data não há o que repetir.
+        if data.tasks[i].due.is_none() && !r.is_empty() {
+            data.tasks[i].due = Some(first.unwrap_or(today).to_string());
+        }
+    }
+    if let Some(r) = args.get("remind").and_then(Value::as_i64) {
+        data.tasks[i].remind = u32::try_from(r).ok().filter(|&r| r <= 43200);
+    }
+    if let Some(labels) = args.get("labels").and_then(Value::as_array) {
+        data.tasks[i].labels = labels.iter().filter_map(Value::as_str).map(|l| l.trim().trim_start_matches('@').replace(' ', "-")).filter(|l| !l.is_empty()).collect();
+    }
+    if let Some(doing) = args.get("doing").and_then(Value::as_bool) {
+        data.tasks[i].doing = doing;
+    }
+    if data.tasks[i].time.is_some() && data.tasks[i].due.is_none() {
+        return Err("time needs a due date".into());
+    }
     if let Some(done) = args.get("done").and_then(Value::as_bool) {
         let id = data.tasks[i].id;
         data.set_done(id, done);
@@ -314,6 +414,7 @@ fn call(data: &mut Data, name: &str, args: &Value) -> Result<(String, bool), Str
                     }
                 })
                 .filter(|t| query.is_empty() || t.title.to_lowercase().contains(&query) || t.notes.to_lowercase().contains(&query))
+                .filter(|t| str_arg(args, "label").is_none_or(|l| t.labels.iter().any(|x| quick::fold(x) == quick::fold(l.trim_start_matches('@')))))
                 .filter(|t| args.get("parent").and_then(Value::as_u64).is_none_or(|p| data.parent_of(t).unwrap_or(0) == p))
                 .map(|t| task_json(data, t))
                 .collect();
@@ -348,6 +449,25 @@ fn call(data: &mut Data, name: &str, args: &Value) -> Result<(String, bool), Str
                 data.add_child(id, sub);
             }
             Ok((pretty(task_json(data, &data.tasks[data.task_index(id).unwrap()])), true))
+        }
+        "quick_add" => {
+            let text = required(args, "text")?;
+            let names: Vec<&str> = data.projects.iter().filter(|p| p.active()).map(|p| p.name.as_str()).collect();
+            let q = quick::parse(text, Local::now().naive_local(), false, &names);
+            let mut t = Stored { project: q.project.clone().unwrap_or_default(), ..Default::default() };
+            q.apply(&mut t);
+            let id = data.push_task(t);
+            let i = data.task_index(id).unwrap();
+            data.touch_task(i);
+            Ok((pretty(task_json(data, &data.tasks[i])), true))
+        }
+        "completed_report" => {
+            let days = args.get("days").and_then(Value::as_u64).unwrap_or(14).clamp(1, 365);
+            let r = views::report(data, today, days);
+            let from = r.days.first().map_or(today, |(d, _)| *d);
+            let done: Vec<Value> = data.log.iter().filter(|l| l.day().is_some_and(|d| d >= from)).map(|l| json!({ "title": l.title, "project": l.project, "at": l.at })).collect();
+            let per_day: serde_json::Map<String, Value> = r.days.iter().map(|(d, n)| (d.to_string(), json!(n))).collect();
+            Ok((pretty(json!({ "today": r.today, "week": r.week, "streak": r.streak, "per_day": per_day, "completed": done })), false))
         }
         "update_task" => {
             let id = task_id(args)?;
@@ -448,6 +568,17 @@ mod tests {
         let v: Value = r.body_mut().read_json().unwrap();
         assert!(v["result"]["content"][0]["text"].as_str().unwrap().contains("via http"));
 
+        let api = |tool: &str, body: &str| {
+            let mut r = agent.post(&format!("http://127.0.0.1:{port}/api/{tool}")).send(body).unwrap();
+            (r.status().as_u16(), r.body_mut().read_json::<Value>().unwrap())
+        };
+        assert_eq!(api("quick_add", r#"{"text":"pagar luz amanhã 15h !alta"}"#).1["time"], "15:00");
+        assert_eq!(api("list_tasks", "").1["count"], 2);
+        assert_eq!(api("delete_task", r#"{"id":99}"#).0, 400);
+        assert_eq!((api("nada", "{}").0, api("list_tasks", "[1]").0), (404, 400));
+        let evil = agent.post(&format!("http://127.0.0.1:{port}/api/list_tasks")).header("Origin", "https://evil.example").send("{}").unwrap();
+        assert_eq!(evil.status(), 403);
+
         assert_eq!(post(json!({ "jsonrpc": "2.0", "method": "notifications/initialized" })).status(), 202);
         assert_eq!(agent.get(&url).call().unwrap().status(), 405);
         let evil = agent.post(&url).header("Origin", "https://evil.example").send_json(rpc("ping", json!({}))).unwrap();
@@ -471,6 +602,25 @@ mod tests {
         let names: Vec<&str> = list["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
         assert!(names.contains(&"create_task") && names.contains(&"list_projects"));
         assert_eq!(handle(rpc("nope", json!({}))).unwrap()["error"]["code"], -32601);
+    }
+
+    #[test]
+    fn new_fields_and_rollback() {
+        let mut d = Data::default();
+        let (out, _) = call(&mut d, "create_task", &json!({
+            "title": "Reunião", "due": "2026-12-28", "time": "9:30", "duration": 45, "deadline": "2026-12-30",
+            "repeat": "week:1", "remind": 10, "labels": ["@cliente"], "doing": true
+        }))
+        .unwrap();
+        let t: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!((t["time"].as_str(), t["repeat"].as_str(), t["labels"][0].as_str()), (Some("09:30"), Some("week:1"), Some("cliente")));
+        let (resp, changed) = handle(&rpc("tools/call", json!({ "name": "create_task", "arguments": { "title": "x", "repeat": "nunca" } })), &mut d);
+        assert!(!changed && resp.unwrap()["result"]["isError"] == true);
+        assert_eq!(d.tasks.len(), 1);
+        call(&mut d, "update_task", &json!({ "id": 1, "done": true })).unwrap();
+        assert!(!d.tasks[0].done && d.tasks[0].due.as_deref() != Some("2026-12-28"));
+        let (out, _) = call(&mut d, "completed_report", &json!({})).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&out).unwrap()["today"], 1);
     }
 
     #[test]
