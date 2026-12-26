@@ -321,7 +321,9 @@ fn apply_fields(data: &mut Data, i: usize, args: &Value) -> Result<(), String> {
         if !project.is_empty() {
             data.add_project(project);
         }
-        data.tasks[i].project = project.into();
+        if data.tasks[i].project != project {
+            data.move_to_project(i, project);
+        }
     }
     if let Some(due) = str_arg(args, "due") {
         data.tasks[i].due = parse_due(due)?;
@@ -507,7 +509,7 @@ fn call(data: &mut Data, name: &str, args: &Value) -> Result<(String, bool), Str
                 let tasks: Vec<&Stored> = data.tasks.iter().filter(|t| t.project == p.name).collect();
                 json!({ "name": p.name, "open": tasks.iter().filter(|t| !t.done).count(), "total": tasks.len() })
             };
-            let active: Vec<Value> = data.projects.iter().filter(|p| !p.trashed).map(project).collect();
+            let active: Vec<Value> = data.projects.iter().filter(|p| p.active()).map(project).collect();
             let trashed: Vec<Value> = data.projects.iter().filter(|p| p.trashed).map(project).collect();
             Ok((pretty(json!({ "projects": active, "trash": trashed })), false))
         }
@@ -650,6 +652,9 @@ mod tests {
         assert_eq!(d.parent_of(&d.tasks[d.task_index(neta["id"].as_u64().unwrap()).unwrap()]), None);
         assert!(call(&mut d, "create_task", &json!({ "title": "x", "due": "amanhã" })).is_err());
         assert_eq!(d.tasks.len(), 3);
+        call(&mut d, "update_task", &json!({ "id": id, "project": "Rua" })).unwrap();
+        assert!(d.children(id).iter().all(|&c| d.tasks[c].project == "Rua"));
+        call(&mut d, "update_task", &json!({ "id": id, "project": "Casa" })).unwrap();
         call(&mut d, "trash_project", &json!({ "name": "Casa" })).unwrap();
         assert!(call(&mut d, "get_task", &json!({ "id": id })).is_err());
         let (out, _) = call(&mut d, "list_tasks", &json!({ "status": "all" })).unwrap();
