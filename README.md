@@ -57,7 +57,7 @@ O to-dolis guarda tudo num arquivo JSON local e não depende de conta nem de ser
 
 ## Instalação
 
-Ainda não há versão publicada. O GitHub Actions compila para Windows e Linux: cada execução do workflow **Build** guarda os executáveis, e uma tag `v*` os publica em Releases. Para compilar é preciso o [Rust](https://rustup.rs) (edição 2024).
+Baixe o executável em [Releases](https://github.com/Murilo-Possamai/to-dolis/releases/latest): `to-dolis-windows-x64.exe` ou `to-dolis-linux-x64` (no Linux, dê permissão com `chmod +x`). Não precisa instalar. Para compilar é preciso o [Rust](https://rustup.rs) (edição 2024).
 
 ```sh
 git clone https://github.com/Murilo-Possamai/to-dolis.git
