@@ -36,7 +36,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           export XDG_DATA_HOME="$(mktemp -d)"
-          xvfb-run -a target/release/to-dolis > app.log 2>&1 &
+          xvfb-run -a target/release/to-dolis --tray > app.log 2>&1 &
           for i in $(seq 20); do curl -sf http://127.0.0.1:47821/api >/dev/null && break; sleep 1; done
           curl -sf http://127.0.0.1:47821/api/quick_add -d '{"text":"testar hoje 0h01 !alta"}' || { cat app.log; exit 1; }
           sleep 8
