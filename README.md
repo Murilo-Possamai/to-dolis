@@ -52,7 +52,7 @@ O to-dolis guarda tudo num arquivo JSON local e não depende de conta nem de ser
 
 **Interface**
 - Tema escuro e claro, cor de destaque configurável e escala da interface
-- Barra de título própria, bandeja do sistema e instância única
+- Barra de título própria, bandeja do sistema, instância única e opção de abrir junto com o sistema
 - Português e inglês
 
 ## Instalação
@@ -139,6 +139,7 @@ cargo test      # testes
 | `src/quick.rs` | Adição rápida, repetições e linguagem dos filtros |
 | `src/views.rs` | Campos do detalhe, ordenação, relatórios e blocos do calendário |
 | `src/ics.rs` | Importação e exportação `.ics` |
+| `src/autostart.rs` | Abrir junto com o sistema |
 | `src/notify.rs` | Notificações do sistema |
 | `src/map.rs` | Layout do mapa mental |
 | `src/mcp.rs` | Servidor MCP (JSON-RPC sobre HTTP) e API REST |
