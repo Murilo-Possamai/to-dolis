@@ -12,6 +12,7 @@ use std::cell::{Cell, RefCell};
 use std::time::{Duration, Instant};
 use std::{collections::HashMap, env, fs, path::PathBuf, rc::Rc, sync::Arc};
 
+mod autostart;
 mod chat;
 mod data;
 mod ics;
@@ -1841,6 +1842,19 @@ fn main() -> Result<(), slint::PlatformError> {
         bind_hotkey(keys);
     });
 
+    let weak = ui.as_weak();
+    std::thread::spawn(move || {
+        let on = autostart::refresh();
+        let _ = weak.upgrade_in_event_loop(move |ui| ui.set_autostart(on));
+    });
+    let (l, weak) = (lang.clone(), ui.as_weak());
+    ui.on_set_autostart(move |on| {
+        let Some(ui) = weak.upgrade() else { return };
+        let error = autostart::set(on).err().map(|e| format!("{} ({e})", views::text(&l, "settings.autostart_error")));
+        ui.set_autostart_error(error.unwrap_or_default().into());
+        ui.set_autostart(autostart::enabled());
+    });
+
     ui.set_tasks_folder(config.borrow().tasks_folder.as_str().into());
     let (sc, st, u, l, weak) = (save_config.clone(), state.clone(), update.clone(), lang.clone(), ui.as_weak());
     ui.on_set_tasks_folder(move |folder| {
@@ -2010,7 +2024,9 @@ fn main() -> Result<(), slint::PlatformError> {
 
     update(false, &|_| {});
     ui.window().set_maximized(true);
-    ui.show()?;
+    if !env::args().any(|a| a == autostart::TRAY_ARG) {
+        ui.show()?;
+    }
     slint::run_event_loop()?;
     drop((tray, tick_timer, capture));
     Ok(())

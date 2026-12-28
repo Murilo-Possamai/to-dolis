@@ -1075,6 +1075,9 @@ component SettingsPage inherits Rectangle {
     in property <bool> auto-children;
     in property <bool> auto-parent;
     callback set-auto(string, bool);
+    in property <bool> autostart;
+    in property <string> autostart-error;
+    callback set-autostart(bool);
     in property <string> hotkey;
     in property <string> hotkey-error;
     callback set-hotkey(string);
@@ -1193,6 +1196,10 @@ component SettingsPage inherits Rectangle {
                     color: Theme.muted;
                     font-size: Theme.scaled(12px, Theme.ui-scale);
                 }
+                Rectangle { height: Theme.scaled(1px, Theme.ui-scale); background: Theme.line; }
+                Toggle { text: Lang.t("settings.autostart"); on: root.autostart; toggled(v) => { root.set-autostart(v); } }
+                if root.autostart-error != "": Note { text: root.autostart-error; color: Theme.red; }
+                Note { text: Lang.t("settings.autostart_note"); }
             }
 
             Section {
@@ -3327,6 +3334,9 @@ export component AppWindow inherits Window {
     in property <bool> auto-children;
     in property <bool> auto-parent;
     callback set-auto(string, bool);
+    in property <bool> autostart;
+    in property <string> autostart-error;
+    callback set-autostart(bool);
     in property <string> hotkey;
     in property <string> hotkey-error;
     callback set-hotkey(string);
@@ -3690,6 +3700,9 @@ export component AppWindow inherits Window {
                         auto-children: root.auto-children;
                         auto-parent: root.auto-parent;
                         set-auto(k, v) => { root.set-auto(k, v); }
+                        autostart: root.autostart;
+                        autostart-error: root.autostart-error;
+                        set-autostart(v) => { root.set-autostart(v); }
                         hotkey: root.hotkey;
                         hotkey-error: root.hotkey-error;
                         set-hotkey(h) => { root.set-hotkey(h); }

@@ -232,5 +232,8 @@
   "settings.ics_export": "EXPORTAR",
   "settings.ics_imported": "{n} tarefa(s) importada(s).",
   "settings.ics_exported": "Salvo em {path}",
-  "settings.ics_note": "Importa eventos futuros do Google Agenda, Outlook ou Apple como tarefas, num projeto com o nome do arquivo. Exporta as tarefas com data para abrir neles."
+  "settings.ics_note": "Importa eventos futuros do Google Agenda, Outlook ou Apple como tarefas, num projeto com o nome do arquivo. Exporta as tarefas com data para abrir neles.",
+  "settings.autostart": "Abrir junto com o sistema",
+  "settings.autostart_note": "Começa só na bandeja, para os lembretes e a captura rápida já funcionarem.",
+  "settings.autostart_error": "Não consegui mudar a inicialização do sistema."
 }

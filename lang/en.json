@@ -232,5 +232,8 @@
   "settings.ics_export": "EXPORT",
   "settings.ics_imported": "{n} task(s) imported.",
   "settings.ics_exported": "Saved to {path}",
-  "settings.ics_note": "Imports future events from Google Calendar, Outlook or Apple as tasks, in a project named after the file. Exports dated tasks to open in them."
+  "settings.ics_note": "Imports future events from Google Calendar, Outlook or Apple as tasks, in a project named after the file. Exports dated tasks to open in them.",
+  "settings.autostart": "Open when the system starts",
+  "settings.autostart_note": "Starts in the tray only, so reminders and quick capture are ready.",
+  "settings.autostart_error": "Could not change the system startup."
 }
